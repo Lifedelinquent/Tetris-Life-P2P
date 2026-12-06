@@ -447,6 +447,7 @@ export class BattleManager {
     addGarbage(lines) {
         const cols = this.engine.grid[0].length;
         let toApply = lines;
+        let applied = 0;
         while (toApply > 0 && this.pendingGarbageQueue.length > 0) {
             const front = this.pendingGarbageQueue[0];
             const take = Math.min(toApply, front.lines);
@@ -459,6 +460,27 @@ export class BattleManager {
             front.lines -= take;
             toApply -= take;
             if (front.lines === 0) this.pendingGarbageQueue.shift();
+            applied += take;
+        }
+
+        if (applied > 0) {
+            // The whole stack just rose by `applied` rows. Keep bomb
+            // coordinates in step, otherwise defuse checks and detonation
+            // look at the wrong cells. Bombs pushed off the top are gone.
+            const eng = this.engine;
+            if (eng.activeBombs && eng.activeBombs.length) {
+                for (const b of eng.activeBombs) b.y -= applied;
+                const lostIds = new Set(eng.activeBombs.filter(b => b.y < 0).map(b => b.id));
+                eng.activeBombs = eng.activeBombs.filter(b => !lostIds.has(b.id));
+                if (lostIds.size && this._bombTimers) {
+                    this._bombTimers = this._bombTimers.filter(bt => !lostIds.has(bt.id));
+                }
+            }
+
+            // Don't let the rising stack swallow the falling piece: nudge it
+            // up until it's clear (spawn area is above the visible board).
+            let guard = applied + 2;
+            while (eng.currentPiece && eng.collide() && guard-- > 0) eng.pos.y--;
         }
         this.engine.gridChanged = true;
     }
@@ -468,8 +490,12 @@ export class BattleManager {
         if (!meter) return;
         const fill = meter.querySelector('.garbage-fill');
         if (fill) {
-            fill.style.height = `${Math.min(this.pendingGarbage * 30, 600)}px`;
+            // One segment per board row, so the bar reads as "rows incoming".
+            const rows = this.engine.grid.length || 20;
+            fill.style.height = `${Math.min(100, (this.pendingGarbage / rows) * 100)}%`;
         }
+        const n = this.pendingGarbage;
+        meter.dataset.level = n >= 8 ? 'critical' : n >= 4 ? 'high' : n > 0 ? 'low' : 'none';
     }
 
     resetAfterKO() {

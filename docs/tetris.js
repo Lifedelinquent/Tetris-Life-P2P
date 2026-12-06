@@ -20,15 +20,18 @@ export const PIECES = {
 // Shapes that the Color Buster can take (random selection)
 export const BUSTER_SHAPES = ['I', 'J', 'L', 'O', 'S', 'T', 'Z'];
 
+// Neon palette tuned for a black board: every piece is bright enough to
+// read at a glance (the old pure #0000f0 J nearly vanished) and the hues
+// match the cyan/magenta/gold UI chrome.
 export const COLORS = {
-    'I': '#00f0f0',
-    'LIGHTNING_I': '#00f0f0', // Same visual as I — blocked from hold
-    'J': '#0000f0',
-    'L': '#f0a000',
-    'O': '#f0f000',
-    'S': '#00f000',
-    'T': '#a000f0',
-    'Z': '#f00000',
+    'I': '#2EE6F0',
+    'LIGHTNING_I': '#2EE6F0', // Same visual as I — blocked from hold
+    'J': '#4D7CFF',
+    'L': '#FF9A2E',
+    'O': '#FFD93D',
+    'S': '#3DFF7A',
+    'T': '#B65CFF',
+    'Z': '#FF4064',
     'G': '#777777', // Garbage
     'B': '#ff00ff', // Bomb (legacy)
     'BOMB': '#ff00ff', // Timer Mine Bomb
@@ -80,6 +83,9 @@ export class TetrisEngine {
         // Visual toggles - main.js sets these from the settings module.
         this.showGhost = true;
 
+        // Short-lived board effects (render-only, never affect game state).
+        this.fx = { clearRows: null, lockCells: null, dropTrail: null, ko: null };
+
         // Seeded randomizer system
         this.seed = seed;
         this.rng = this.createRNG(seed);
@@ -91,7 +97,13 @@ export class TetrisEngine {
 
     createRNG(seed) {
         // Mulberry32 seeded generator (returns 0..1 values)
-        let h = seed === null ? Math.floor(Math.random() * 0xFFFFFFFF) : seed;
+        // The P2P host sends Math.random() (a float in [0,1)). Mulberry32's
+        // integer ops truncate fractions, so every float seed used to collapse
+        // to the same sequence. Scale fractional seeds into the 32-bit range.
+        let h;
+        if (seed === null || seed === undefined) h = Math.floor(Math.random() * 0xFFFFFFFF);
+        else if (Number.isInteger(seed)) h = seed >>> 0;
+        else h = Math.floor((Math.abs(seed) % 1) * 0x100000000) >>> 0;
         return function() {
             let t = h += 0x6D2B79F5;
             t = Math.imul(t ^ (t >>> 15), t | 1);
@@ -142,7 +154,9 @@ export class TetrisEngine {
         // top edge. Negative rows are skipped by collide() so this is safe.
         this.pos = { x: Math.floor(COLS / 2) - 2, y: -1 };
         this.rotation = 0;
+        const holdWasSpent = !this.canHold;
         this.canHold = true;
+        if (holdWasSpent) this.renderHold();
         this.lastMoveWasRotation = false;
 
         // Lock-delay state - resets per piece. The caller (main.js) drives
@@ -202,6 +216,26 @@ export class TetrisEngine {
         }
 
         this.rotation = oldRotation;
+    }
+
+    // 180° rotation with a small kick list (floor, then sideways, then up).
+    // Returns true if the rotation succeeded.
+    rotate180() {
+        if (this.currentPiece === 'O' || this.currentPiece === 'BOMB') return false;
+        const oldRotation = this.rotation;
+        const oldPos = { ...this.pos };
+        this.rotation = (this.rotation + 2) % 4;
+        const kicks = [[0, 0], [0, -1], [1, 0], [-1, 0], [1, -1], [-1, -1], [0, 1]];
+        for (const [dx, dy] of kicks) {
+            this.pos = { x: oldPos.x + dx, y: oldPos.y + dy };
+            if (!this.collide()) {
+                this.lastMoveWasRotation = true;
+                return true;
+            }
+        }
+        this.rotation = oldRotation;
+        this.pos = oldPos;
+        return false;
     }
 
     // Returns true if the piece is touching the floor or another block below.
@@ -352,6 +386,15 @@ export class TetrisEngine {
 
         if (isBomb && this.onBombPlaced) {
             this.onBombPlaced(bombId);
+        }
+
+        // Lock flash: remember which cells this piece just filled.
+        if (this.fx) {
+            const cells = [];
+            matrix.forEach((row, y) => row.forEach((v, x) => {
+                if (v && this.pos.y + y >= 0) cells.push({ x: this.pos.x + x, y: this.pos.y + y });
+            }));
+            this.fx.lockCells = { cells, start: performance.now() };
         }
 
         // Color Buster: detect target color, remove, gravity. Returns metadata.
@@ -645,6 +688,16 @@ export class TetrisEngine {
         this.grid = newGrid;
         linesCleared = intensity;
 
+        if (this.fx && rowsToClear.length > 0) {
+            this.fx.clearRows = { rows: [...rowsToClear], start: performance.now() };
+            // Locked cells that survived the clear slid down with the stack.
+            if (this.fx.lockCells) {
+                this.fx.lockCells.cells = this.fx.lockCells.cells
+                    .filter(c => !rowsToClear.includes(c.y))
+                    .map(c => ({ x: c.x, y: c.y + rowsToClear.filter(r => r > c.y).length }));
+            }
+        }
+
         // 5. Update bomb positions after rows shift
         if (rowsToClear.length > 0 && this.activeBombs.length > 0) {
             this.updateBombPositions(rowsToClear);
@@ -682,6 +735,7 @@ export class TetrisEngine {
     // Hard drop bypasses lock delay - falls all the way and locks immediately.
     // Returns the lock result with `cellsDropped` for scoring.
     hardDrop() {
+        const fromY = this.pos.y;
         let cellsDropped = 0;
         while (!this.collide()) {
             this.pos.y++;
@@ -689,6 +743,23 @@ export class TetrisEngine {
         }
         this.pos.y--;
         cellsDropped--; // last increment was the colliding step
+
+        // Hard-drop streak: per column, from where the piece was to where it lands.
+        if (this.fx && cellsDropped > 0) {
+            const matrix = this.getRotatedMatrix(this.currentPiece, this.rotation);
+            const cols = new Map();
+            matrix.forEach((row, y) => row.forEach((v, x) => {
+                if (!v) return;
+                const gx = this.pos.x + x;
+                const top = Math.min(cols.has(gx) ? cols.get(gx) : Infinity, y);
+                cols.set(gx, top);
+            }));
+            this.fx.dropTrail = {
+                cols: [...cols.entries()].map(([x, dy]) => ({ x, fromY: fromY + dy, toY: this.pos.y + dy })),
+                color: this.currentPiece === 'BUSTER' ? '#ffffff' : (COLORS[this.currentPiece] || '#ffffff'),
+                start: performance.now(),
+            };
+        }
         this.lastMoveWasRotation = false;
         const result = this.lockPiece();
         result.cellsDropped = Math.max(0, cellsDropped);
@@ -730,55 +801,59 @@ export class TetrisEngine {
         this.renderHold();
     }
 
+    // Draw a piece preview centred in a slot (uses the filled cells' bounding
+    // box, so I and O pieces sit in the middle instead of hugging a corner).
+    _drawPreview(ctx, type, slotX, slotY, slotW, slotH, cell, { alpha = 1, rainbow = false } = {}) {
+        const isBuster = type && type.startsWith && type.startsWith('BUSTER_');
+        const shape = isBuster ? type.substring(7) : (type === 'BUSTER' ? 'T' : type);
+        const matrix = PIECES[shape];
+        if (!matrix) return;
+        let minX = 99, maxX = -1, minY = 99, maxY = -1;
+        matrix.forEach((row, y) => row.forEach((v, x) => {
+            if (!v) return;
+            minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+            minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+        }));
+        const w = (maxX - minX + 1) * cell;
+        const h = (maxY - minY + 1) * cell;
+        const ox = slotX + Math.round((slotW - w) / 2) - minX * cell;
+        const oy = slotY + Math.round((slotH - h) / 2) - minY * cell;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        matrix.forEach((row, y) => row.forEach((v, x) => {
+            if (!v) return;
+            let color = COLORS[type] || COLORS[shape] || COLORS.I;
+            if (rainbow || isBuster || type === 'BUSTER') {
+                color = `hsl(${(Date.now() / 10 + x * 30 + y * 30) % 360}, 100%, 60%)`;
+            }
+            this.drawBeveledCube(ctx, ox + x * cell, oy + y * cell, cell - 2, color);
+        }));
+        ctx.restore();
+    }
+
     renderNext() {
         if (!this.nextCanvas) return;
         const ctx = this.nextCanvas.getContext('2d');
-        ctx.clearRect(0, 0, this.nextCanvas.width, this.nextCanvas.height);
-        const cell = 20;
-
-        this.nextPieces.forEach((type, i) => {
-            // BUSTER shape can be pre-assigned in type string as 'BUSTER_X'
-            const isBuster = type && type.startsWith('BUSTER_');
-            const displayType = isBuster ? type.substring(7) : (type === 'BUSTER' ? 'T' : type);
-            const matrix = PIECES[displayType];
-            if (!matrix) return;
-
-            matrix.forEach((row, y) => {
-                row.forEach((value, x) => {
-                    if (value === 0) return;
-                    const px = x * cell + 10;
-                    const py = y * cell + i * 80 + 20;
-                    if (isBuster || type === 'BUSTER') {
-                        const hue = (Date.now() / 10 + x * 30 + y * 30) % 360;
-                        this.drawBeveledCube(ctx, px, py, cell - 2, `hsl(${hue}, 100%, 60%)`);
-                    } else {
-                        this.drawBeveledCube(ctx, px, py, cell - 2, COLORS[type] || COLORS['I']);
-                    }
-                });
-            });
+        if (!ctx) return;
+        const W = this.nextCanvas.width, H = this.nextCanvas.height;
+        ctx.clearRect(0, 0, W, H);
+        const slotH = H / 3;
+        this.nextPieces.slice(0, 3).forEach((type, i) => {
+            // The very next piece is drawn a touch larger and brighter.
+            const cell = i === 0 ? 22 : 18;
+            this._drawPreview(ctx, type, 0, i * slotH, W, slotH, cell, { alpha: i === 0 ? 1 : 0.8 });
         });
     }
 
     renderHold() {
         if (!this.holdCanvas) return;
         const ctx = this.holdCanvas.getContext('2d');
+        if (!ctx) return;
         ctx.clearRect(0, 0, this.holdCanvas.width, this.holdCanvas.height);
         if (!this.holdPiece) return;
-        const matrix = PIECES[this.holdPiece];
-        if (!matrix) return;
-        const cell = 20;
-
-        matrix.forEach((row, y) => {
-            row.forEach((value, x) => {
-                if (value === 0) return;
-                this.drawBeveledCube(
-                    ctx,
-                    x * cell + 10, y * cell + 20,
-                    cell - 2,
-                    COLORS[this.holdPiece]
-                );
-            });
-        });
+        // Greyed out while hold is spent for the current piece.
+        this._drawPreview(ctx, this.holdPiece, 0, 0, this.holdCanvas.width, this.holdCanvas.height, 22,
+            { alpha: this.canHold ? 1 : 0.3 });
     }
 
     // Shared beveled-cube renderer. Works for any base color (hex, hsl)
@@ -881,17 +956,30 @@ export class TetrisEngine {
 
     render() {
         if (!this.ctx) return;
+        const now = performance.now();
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+        this._drawBoardBackdrop(this.ctx);
 
         // Safety: Ensure grid exists
         if (!this.grid || this.grid.length === 0) return;
 
         // Draw Grid
         this.grid.forEach((row, y) => {
+            const grey = this._koGrey(y, now);
             row.forEach((value, x) => {
-                if (value !== 0) this.drawBlock(this.ctx, x, y, value);
+                if (value === 0) return;
+                if (grey) this.drawBeveledCube(this.ctx, x * BLOCK_SIZE, y * BLOCK_SIZE, BLOCK_SIZE, '#4a4e5c');
+                else this.drawBlock(this.ctx, x, y, value);
             });
         });
+
+        // After a knock-out there's no live piece worth drawing.
+        if (this.fx && this.fx.ko) {
+            this._drawBoardFx(this.ctx, now);
+            this.updateEffects();
+            this.drawEffects();
+            return;
+        }
 
         // Safety: Need a valid piece to draw ghost/piece
         if (!this.currentPiece || (!PIECES[this.currentPiece] && this.currentPiece !== 'BUSTER')) return;
@@ -911,14 +999,12 @@ export class TetrisEngine {
 
             const matrix = this.getRotatedMatrix(this.currentPiece, this.rotation);
 
-            if (this.showGhost) {
-                this.ctx.globalAlpha = 0.25;
+            if (this.showGhost && finalGhostY > this.pos.y) {
                 matrix.forEach((row, y) => {
                     row.forEach((value, x) => {
-                        if (value !== 0) this.drawBlock(this.ctx, this.pos.x + x, finalGhostY + y, this.currentPiece);
+                        if (value !== 0) this._drawGhostCell(this.ctx, this.pos.x + x, finalGhostY + y, this.currentPiece);
                     });
                 });
-                this.ctx.globalAlpha = 1.0;
             }
 
             // Draw Current Piece
@@ -942,8 +1028,140 @@ export class TetrisEngine {
         }
 
         // Render Effects
+        this._drawBoardFx(this.ctx, now);
         this.updateEffects();
         this.drawEffects();
+    }
+
+    /** Start the knock-out animation: the stack greys out bottom-up, then crumbles. */
+    startKoEffect() {
+        if (!this.fx || this.fx.ko) return;
+        this.fx.ko = { start: performance.now(), crumbled: false };
+    }
+
+    // Cached faint grid + subtle vertical vignette, redrawn only on resize.
+    _drawBoardBackdrop(ctx) {
+        const w = this.canvas.width, h = this.canvas.height;
+        if (!this._backdrop || this._backdrop.width !== w || this._backdrop.height !== h) {
+            const c = document.createElement('canvas');
+            c.width = w; c.height = h;
+            const g = c.getContext('2d');
+            if (g) {
+                const bg = g.createLinearGradient(0, 0, 0, h);
+                bg.addColorStop(0, '#05050c');
+                bg.addColorStop(1, '#0c0c1c');
+                g.fillStyle = bg;
+                g.fillRect(0, 0, w, h);
+                g.strokeStyle = 'rgba(120, 160, 255, 0.07)';
+                g.lineWidth = 1;
+                g.beginPath();
+                for (let x = 1; x < COLS; x++) { g.moveTo(x * BLOCK_SIZE + 0.5, 0); g.lineTo(x * BLOCK_SIZE + 0.5, h); }
+                for (let y = 1; y < ROWS; y++) { g.moveTo(0, y * BLOCK_SIZE + 0.5); g.lineTo(w, y * BLOCK_SIZE + 0.5); }
+                g.stroke();
+            }
+            this._backdrop = c;
+        }
+        try { ctx.drawImage(this._backdrop, 0, 0); } catch (e) { /* headless */ }
+    }
+
+    // Ghost piece: hollow outline in the piece colour with a faint fill.
+    _drawGhostCell(ctx, x, y, type) {
+        const color = type === 'BUSTER' ? '#ffffff' : (COLORS[type] || '#ffffff');
+        const px = x * BLOCK_SIZE, py = y * BLOCK_SIZE;
+        ctx.save();
+        ctx.globalAlpha = 0.14;
+        ctx.fillStyle = color;
+        ctx.fillRect(px + 2, py + 2, BLOCK_SIZE - 4, BLOCK_SIZE - 4);
+        ctx.globalAlpha = 0.75;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(px + 3, py + 3, BLOCK_SIZE - 6, BLOCK_SIZE - 6);
+        ctx.restore();
+    }
+
+    // Render-only effects layered over the board.
+    _drawBoardFx(ctx, now) {
+        const fx = this.fx;
+        if (!fx) return;
+        const W = COLS * BLOCK_SIZE;
+
+        if (fx.dropTrail) {
+            const t = (now - fx.dropTrail.start) / 180;
+            if (t >= 1) fx.dropTrail = null;
+            else {
+                ctx.save();
+                for (const c of fx.dropTrail.cols) {
+                    const y0 = Math.max(0, c.fromY) * BLOCK_SIZE;
+                    const y1 = c.toY * BLOCK_SIZE;
+                    if (y1 <= y0) continue;
+                    const g = ctx.createLinearGradient(0, y0, 0, y1);
+                    g.addColorStop(0, 'rgba(255,255,255,0)');
+                    g.addColorStop(1, fx.dropTrail.color);
+                    ctx.globalAlpha = 0.45 * (1 - t);
+                    ctx.fillStyle = g;
+                    ctx.fillRect(c.x * BLOCK_SIZE + 6, y0, BLOCK_SIZE - 12, y1 - y0);
+                }
+                ctx.restore();
+            }
+        }
+
+        if (fx.lockCells) {
+            const t = (now - fx.lockCells.start) / 160;
+            if (t >= 1) fx.lockCells = null;
+            else {
+                ctx.save();
+                ctx.globalAlpha = 0.55 * (1 - t);
+                ctx.fillStyle = '#ffffff';
+                for (const c of fx.lockCells.cells) ctx.fillRect(c.x * BLOCK_SIZE, c.y * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+                ctx.restore();
+            }
+        }
+
+        if (fx.clearRows) {
+            const t = (now - fx.clearRows.start) / 260;
+            if (t >= 1) fx.clearRows = null;
+            else {
+                // Bright bar that pinches toward the centre as it fades.
+                const big = fx.clearRows.rows.length >= 4;
+                ctx.save();
+                for (const r of fx.clearRows.rows) {
+                    const w = W * (1 - t * t);
+                    ctx.globalAlpha = 0.9 * (1 - t);
+                    ctx.fillStyle = big ? '#FFF6B0' : '#ffffff';
+                    ctx.fillRect((W - w) / 2, r * BLOCK_SIZE + 4, w, BLOCK_SIZE - 8);
+                    ctx.globalAlpha = 0.35 * (1 - t);
+                    ctx.fillRect(0, r * BLOCK_SIZE, W, BLOCK_SIZE);
+                }
+                ctx.restore();
+            }
+        }
+
+        if (fx.ko) {
+            const elapsed = now - fx.ko.start;
+            if (!fx.ko.crumbled && elapsed > 750) {
+                fx.ko.crumbled = true;
+                for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+                    if (this.grid[y] && this.grid[y][x] !== 0 && Math.random() < 0.35) {
+                        this.spawnBlockEffect(x * BLOCK_SIZE, y * BLOCK_SIZE, '#8a8fa0', 2);
+                    }
+                }
+            }
+            if (fx.ko.crumbled) {
+                ctx.save();
+                ctx.globalAlpha = Math.min(0.55, (elapsed - 750) / 900);
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, W, ROWS * BLOCK_SIZE);
+                ctx.restore();
+            }
+        }
+    }
+
+    // Colour for a cell, accounting for the knock-out grey wave.
+    _koGrey(y, now) {
+        const ko = this.fx && this.fx.ko;
+        if (!ko) return false;
+        const wave = ((now - ko.start) / 700) * ROWS; // rows covered so far, bottom-up
+        return (ROWS - 1 - y) < wave;
     }
 
     // Calculate which color the BUSTER would target at the given Y position

@@ -6,40 +6,51 @@ import { HOST_USER_ID, GUEST_USER_ID } from './config.js';
 import { settings } from './settings.js';
 import { animateNumber } from './vfx.js';
 
-// --- Power-up button styling driven by the BattleManager's currency ---
+// --- Power-up buttons: progress rings + ready state ---
+//
+// Each button carries a ring that fills toward its cost (bank / cost), so
+// players can see how close they are to the next power-up, not just
+// whether they can afford it. Styling lives in CSS; this only sets classes
+// and the --pct custom property.
 
-const POWERUP_STYLES = {
-    shield: { id: 'shield-btn', glow: '0 0 15px #0DFF72, 0 0 30px #0DFF72',                     ready: 'shield' },
-    rush:   { id: 'rush-btn',   glow: '0 0 15px #FFFF00, 0 0 30px #FFFF00',                     ready: 'lightning' },
-    twin:   { id: 'twin-btn',   glow: '0 0 15px #FF00FF, 0 0 30px #FF00FF',                     ready: 'bomb' },
-    buster: { id: 'buster-btn', glow: '0 0 15px #FFFFFF, 0 0 30px #00FFFF, 0 0 45px #FF00FF',   ready: 'colorBuster' },
-};
+const POWERUPS = [
+    { key: 'shield', id: 'shield-btn', costSetting: 'shieldCost' },
+    { key: 'rush',   id: 'rush-btn',   costSetting: 'lightningCost' },
+    { key: 'twin',   id: 'twin-btn',   costSetting: 'bombCost' },
+    { key: 'buster', id: 'buster-btn', costSetting: 'colorBusterCost' },
+];
+
+/** Paint rings for one side from a bank value. Works for the opponent too. */
+export function updatePowerUpRings(prefix, bank, { interactive = false, shieldArmed = false } = {}) {
+    for (const def of POWERUPS) {
+        const btn = document.getElementById(`${prefix}-${def.id}`);
+        if (!btn) continue;
+        const cost = Math.max(1, settings[def.costSetting] || 1);
+        const pct = Math.min(100, Math.round((bank / cost) * 100));
+        const ready = bank >= cost && !(def.key === 'shield' && shieldArmed);
+        btn.style.setProperty('--pct', pct);
+        btn.style.removeProperty('box-shadow');
+        btn.style.removeProperty('animation');
+
+        const wasReady = btn.classList.contains('ready');
+        btn.classList.toggle('ready', ready);
+        if (ready && !wasReady) {
+            // One-shot pop when a power-up becomes affordable.
+            btn.classList.remove('just-ready');
+            void btn.offsetWidth;
+            btn.classList.add('just-ready');
+        }
+        if (interactive) btn.disabled = !ready;
+        if (def.key === 'shield') btn.classList.toggle('active', shieldArmed);
+    }
+}
 
 export function updatePowerUpUI(battle, prefix) {
     if (!battle) return;
-    const status = battle.getPowerUpStatus();
-
-    for (const [, def] of Object.entries(POWERUP_STYLES)) {
-        const btn = document.getElementById(`${prefix}-${def.id}`);
-        if (!btn) continue;
-
-        if (status[def.ready]) {
-            btn.classList.add('ready');
-            btn.disabled = false;
-            btn.style.boxShadow = def.glow;
-            btn.style.animation = 'pulse 1s infinite';
-        } else {
-            btn.classList.remove('ready');
-            btn.disabled = true;
-            btn.style.boxShadow = 'none';
-            btn.style.animation = 'none';
-        }
-    }
-
-    // Shield is special - while it's standing by, mark the button "active"
-    // so the player sees their consumable is armed.
-    const shieldBtn = document.getElementById(`${prefix}-shield-btn`);
-    if (shieldBtn && battle.shieldActive) shieldBtn.classList.add('active');
+    updatePowerUpRings(prefix, battle.totalLinesCleared, {
+        interactive: true,
+        shieldArmed: !!battle.shieldActive,
+    });
 }
 
 // --- Avatar mood swapping based on score lead ---
@@ -62,16 +73,20 @@ export function updateAvatar({ fb, p2, score }) {
     const lifeDiff   = isHost ? myDiff  : oppDiff;
     const chronoDiff = isHost ? oppDiff : myDiff;
 
+    // Vs CPU only the human's face reacts; the bot keeps its robot avatar.
+    const localPrefix = isHost ? 'p1' : 'p2';
+    const skip = (prefix) => fb.isCpu && prefix !== localPrefix;
+
     const p1Avatar = document.getElementById('p1-avatar');
-    if (p1Avatar) {
+    if (p1Avatar && !skip('p1')) {
         // Brian uses "angry" instead of "mad" for the most-losing face
         const face = _faceFor(lifeDiff) === 'mad' ? 'angry' : _faceFor(lifeDiff);
-        const path = `avatars/brian${face}.png`;
+        const path = `avatars/brian${face}.webp`;
         if (!p1Avatar.src.includes(path)) p1Avatar.src = path;
     }
     const p2Avatar = document.getElementById('p2-avatar');
-    if (p2Avatar) {
-        const path = `avatars/fernando${_faceFor(chronoDiff)}.png`;
+    if (p2Avatar && !skip('p2')) {
+        const path = `avatars/fernando${_faceFor(chronoDiff)}.webp`;
         if (!p2Avatar.src.includes(path)) p2Avatar.src = path;
     }
 }
@@ -95,14 +110,14 @@ export function updateOpponentRecord(fb, opponentStats) {
 
 // --- Match-end stats card ---
 
-export function populateStatsCard({ battle, startTime, score }) {
+export function populateStatsCard({ battle, startTime, endTime = Date.now(), score, capMs = settings.matchDurationMs }) {
     const lines    = battle ? battle.linesClearedTotal : 0;
     const tetris   = battle ? battle.tetrises          : 0;
     const maxCombo = battle ? battle.maxCombo          : 0;
     const attack   = battle ? battle.linesSent         : 0;
 
     const elapsedMs = startTime
-        ? Math.min(settings.matchDurationMs, Date.now() - startTime)
+        ? Math.min(capMs, endTime - startTime)
         : 0;
     const elapsedSec = Math.floor(elapsedMs / 1000);
     const m = Math.floor(elapsedSec / 60);

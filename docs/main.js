@@ -2,6 +2,7 @@ import { TetrisEngine } from './tetris.js';
 import { BattleManager } from './battle.js';
 import { ArcadeManager } from './arcade_effects.js';
 import { P2PHandler } from './p2p.js';
+import { CpuOpponent, CPU_LEVELS, loadCpuRecords, rememberRole } from './cpu.js';
 import * as cfg from './config.js';
 import {
     shakeSide,
@@ -12,6 +13,7 @@ import {
     playBombFlyFX,
     playBusterFX,
     animateNumber,
+    launchConfetti,
 } from './vfx.js';
 import * as hud from './hud.js';
 import { createControls } from './controls.js';
@@ -49,28 +51,42 @@ window.arcade = arcade; // Expose globally for debugging
 // ... Global Vars ...
 // ...
 
+let rafId = 0; // the single live render loop
+
 function gameLoop() {
     if (!startTime || isPaused) {
-        requestAnimationFrame(gameLoop);
+        rafId = requestAnimationFrame(gameLoop);
         return;
     }
 
     const now = Date.now();
     const elapsed = now - startTime;
 
-    // Timer UI (counts DOWN from the user-configured match duration)
-    const remaining = Math.max(0, settings.matchDurationMs - elapsed);
-    const mins = Math.floor(remaining / 60000);
-    const secs = Math.floor((remaining % 60000) / 1000);
     const timerEl = document.getElementById('timer');
-    timerEl.innerText = `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-    // Last 10s: red urgency tint
-    timerEl.style.color = (remaining <= 10000) ? '#ff3333' : '#e74c3c';
+    if (isSolo()) {
+        const prog = document.getElementById('solo-progress');
+        if (prog && p1Battle) {
+            const lines = p1Battle.linesClearedTotal;
+            const goal = SOLO_MODES.sprint.goalLines;
+            prog.textContent = soloMode === 'sprint' ? `LINES ${Math.min(lines, goal)}/${goal}` : `LINES ${lines}`;
+        }
+    }
+    if (isUntimed()) {
+        // Sprint / Endless: the clock counts UP and never ends the match.
+        timerEl.innerText = fmtClock(elapsed, soloMode === 'sprint');
+        timerEl.style.color = '#0DC2FF';
+    } else {
+        // Timer UI (counts DOWN from the user-configured match duration)
+        const remaining = Math.max(0, settings.matchDurationMs - elapsed);
+        timerEl.innerText = fmtClock(remaining);
+        // Last 10s: red urgency tint
+        timerEl.style.color = (remaining <= 10000) ? '#ff3333' : '#e74c3c';
 
-    // Time up - end the match if it hasn't already ended.
-    if (remaining <= 0 && matchActive) {
-        endMatchOnTime();
-        return;
+        // Time up - end the match if it hasn't already ended.
+        if (remaining <= 0 && matchActive) {
+            endMatchOnTime();
+            return;
+        }
     }
 
     // Speed curve scales with settings.speedCurvePct (100 = original pacing).
@@ -114,9 +130,15 @@ function gameLoop() {
         console.error("Game Loop Render Error:", e);
     }
 
-    requestAnimationFrame(gameLoop);
+    rafId = requestAnimationFrame(gameLoop);
 }
 window.arcade = arcade; // Expose for debugging
+// Read-only debugging/automation hook (console & test harnesses).
+window.__tetris = {
+    get engine() { return p1; },
+    get battle() { return p1Battle; },
+    get mode() { return fb ? (fb.isCpu ? 'cpu' : fb.userId === 'Solo' ? `solo-${soloMode}` : 'p2p') : 'lobby'; },
+};
 
 
 // Push the music on/off state into both toggle buttons so they always
@@ -229,8 +251,39 @@ let resultRecorded = false; // Prevent duplicate win/loss recording
 
 // A full no-op mock so Solo mode can run all the same code paths as P2P.
 // Every method the rest of the code calls is present and returns sensibly.
+// Solo modes:
+//   ultra   - score attack against the match timer (the original solo mode)
+//   sprint  - clear 40 lines as fast as possible (best = lowest time)
+//   endless - no timer, play until you top out
+const SOLO_MODES = {
+    ultra:   { label: 'SCORE ATTACK', bestKey: 'tetris_life_solo_best' },
+    sprint:  { label: 'SPRINT 40',    bestKey: 'tetris_life_sprint_best_ms', goalLines: 40 },
+    endless: { label: 'ENDLESS',      bestKey: 'tetris_life_endless_best' },
+};
+let soloMode = 'ultra';
+
+function loadSoloBest(mode = 'ultra') {
+    try { return parseInt(localStorage.getItem(SOLO_MODES[mode].bestKey), 10) || 0; }
+    catch (e) { return 0; }
+}
+function saveSoloBest(mode, value) {
+    try { localStorage.setItem(SOLO_MODES[mode].bestKey, String(value)); } catch (e) { /* private mode */ }
+}
+const isSolo = () => fb && fb.userId === 'Solo';
+const isUntimed = () => isSolo() && soloMode !== 'ultra';
+
+function fmtClock(ms, withTenths = false) {
+    const total = Math.max(0, ms);
+    const m = Math.floor(total / 60000);
+    const sec = Math.floor((total % 60000) / 1000);
+    const base = `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
+    return withTenths ? `${base}.${Math.floor((total % 1000) / 100)}` : base;
+}
+
 function createSoloMock() {
-    const stats = { name: 'Solo', wins: 0, losses: 0, pb: 0 };
+    // Sprint ranks by time, so its "pb" (score) slot is unused.
+    const pbMode = soloMode === 'sprint' ? null : soloMode;
+    const stats = { name: 'Solo', wins: 0, losses: 0, pb: pbMode ? loadSoloBest(pbMode) : 0 };
     const noop = () => { };
     const asyncNoop = async () => { };
     const cleanup = () => { };
@@ -272,7 +325,11 @@ function createSoloMock() {
         recordWin: () => { stats.wins++; },
         recordLoss: () => { stats.losses++; },
         resetStats: () => { stats.wins = 0; stats.losses = 0; },
-        updatePB: async (score) => { if (score > stats.pb) stats.pb = score; }
+        updatePB: async (score) => {
+            if (!pbMode || score <= stats.pb) return;
+            stats.pb = score;
+            saveSoloBest(pbMode, score);
+        }
     };
 }
 
@@ -315,8 +372,16 @@ async function initGame(userId, seed = null) {
             remoteCanvas = document.getElementById('p2-canvas');
             remoteNext = document.getElementById('p2-next');
 
-            document.querySelector('.p1-split .player-name').innerText = "SOLO CHALLENGE";
-            document.getElementById('p1-lifetime-wins').innerText = "-";
+            document.querySelector('.p1-split .player-name').innerText = SOLO_MODES[soloMode].label;
+            // In solo the "wins" slot shows the score to beat instead.
+            const winsEl = document.getElementById('p1-lifetime-wins');
+            winsEl.parentElement.firstChild.textContent = 'BEST: ';
+            if (soloMode === 'sprint') {
+                const bestMs = loadSoloBest('sprint');
+                winsEl.innerText = bestMs ? fmtClock(bestMs, true) : '--';
+            } else {
+                winsEl.innerText = (stats.pb || 0).toLocaleString();
+            }
             myScoreId = 'p1-pb';
 
             // Highlight
@@ -364,6 +429,8 @@ async function initGame(userId, seed = null) {
             myScoreId = 'p2-pb';
             myButtonPrefix = 'p2';
         }
+
+        document.body.classList.add('in-game', myButtonPrefix === 'p2' ? 'local-p2' : 'local-p1');
 
         // p1 variable acts as the LOCAL ENGINE (Your Inputs)
         p1 = new TetrisEngine(localCanvas, localNext, localHold, seed);
@@ -472,6 +539,10 @@ async function initGame(userId, seed = null) {
                         // Only trigger win if explicitly game_over === true (not just truthy/undefined)
                         if (p.game_over === true) {
                             if (matchActive && !resultRecorded) {
+                                if (p2 && p2.startKoEffect) p2.startKoEffect();
+                                arcade.createFloatingText('K.O.!',
+                                    myButtonPrefix === 'p1' ? window.innerWidth * 0.7 : window.innerWidth * 0.3,
+                                    window.innerHeight * 0.45, '#FFD93D');
                                 // Record the win locally + bump session KO and reflect it in the HUD
                                 if (p1Battle) {
                                     p1Battle.koCount++;
@@ -482,10 +553,11 @@ async function initGame(userId, seed = null) {
                                 if (fb && fb.recordWin) {
                                     fb.recordWin();
                                 }
-                                handleGameOver(false, "WIN");
+                                handleGameOver(false, "WIN", KO_REVEAL_MS);
                             }
                         } else if (p.type) {
                             p2.currentPiece = p.type;
+                            p2.busterShape = p.busterShape || null;
                             p2.pos = p.pos || { x: 0, y: 0 };
                             p2.rotation = p.rotation || 0;
                             if (p.score !== undefined) {
@@ -507,6 +579,8 @@ async function initGame(userId, seed = null) {
                                 const targetId = userId === "Lifedelinquent" ? 'p2-lines-bank' : 'p1-lines-bank';
                                 const el = document.getElementById(targetId);
                                 if (el) el.innerText = p.linesBank;
+                                // Opponent's rings show how close they are to their next power-up.
+                                hud.updatePowerUpRings(userId === "Lifedelinquent" ? 'p2' : 'p1', p.linesBank);
                             }
                             // Mirror opponent's combo + B2B onto their side of the HUD.
                             if (p.combo !== undefined || p.backToBack !== undefined) {
@@ -554,6 +628,7 @@ function startCountdown(targetStartTime, seed = null) {
     matchActive = false;
     startTime = null;
     resultRecorded = false; // Reset for new match
+    matchEndTime = 0;
 
     if (seed !== null) {
         currentMatchSeed = seed;
@@ -602,6 +677,8 @@ function startCountdown(targetStartTime, seed = null) {
     const p2BankEl = document.getElementById('p2-lines-bank');
     if (p1BankEl) p1BankEl.innerText = '0';
     if (p2BankEl) p2BankEl.innerText = '0';
+    const oppPrefix = myButtonPrefix === 'p1' ? 'p2' : 'p1';
+    hud.updatePowerUpRings(oppPrefix, 0);
 
     // Hide combo + B2B UI for both sides so leftover state from the
     // previous match doesn't linger into the new one.
@@ -624,6 +701,11 @@ function startCountdown(targetStartTime, seed = null) {
     // Hide Game Over Screen explicitly (Fixes stuck overlay on rematch)
     document.getElementById('game-over-screen').classList.add('hidden');
 
+    // VS CPU: the bot plays the same seed and starts on the same "GO!".
+    if (fb && fb.isCpu) {
+        fb.startMatch(targetStartTime, currentMatchSeed, myButtonPrefix === 'p1' ? 'p2' : 'p1');
+    }
+
     const overlay = document.getElementById('countdown-overlay');
     const text = document.getElementById('countdown-text');
     overlay.classList.remove('hidden');
@@ -635,15 +717,15 @@ function startCountdown(targetStartTime, seed = null) {
 
         if (diff > 0) {
             if (diff !== lastDiff) {
-                text.innerText = diff;
+                popCountdown(String(diff), `count-${Math.min(diff, 3)}`);
                 arcade.playSoftBeep(); // Beep on count
                 lastDiff = diff;
             }
         } else {
             clearInterval(interval);
-            text.innerText = "GO!";
+            popCountdown('GO!', 'count-go');
             arcade.playGo(); // Go sound
-            setTimeout(() => overlay.classList.add('hidden'), 500);
+            setTimeout(() => overlay.classList.add('hidden'), 650);
 
             // Audio Switch - Start battle music (MP3 playlist at 40%)
             arcade.stopGameOverMusic(); // Stop any game over music still playing
@@ -654,10 +736,25 @@ function startCountdown(targetStartTime, seed = null) {
             // START GAME
             matchActive = true;
             startTime = Date.now();
-            requestAnimationFrame(gameLoop);
+            cancelAnimationFrame(rafId);
+            rafId = requestAnimationFrame(gameLoop);
             tick();
         }
     }, 100);
+}
+
+// Slam each countdown step in: restart the CSS pop + ring burst.
+function popCountdown(label, cls) {
+    const text = document.getElementById('countdown-text');
+    const ring = document.getElementById('countdown-ring');
+    const stage = text.parentElement;
+    text.textContent = label;
+    stage.className = `countdown-stage ${cls}`;
+    for (const el of [text, ring]) {
+        el.classList.remove('pop');
+        void el.offsetWidth; // restart the animation
+        el.classList.add('pop');
+    }
 }
 
 // Helper: Handle Piece Lock (Scoring & Attacks)
@@ -759,7 +856,7 @@ function handleLock(result, isTSpin = false) {
     // All-Clear (Perfect Clear): if the clear emptied the board entirely,
     // award a fixed +6 attack and play a dramatic flourish.
     if (result.linesCleared > 0 && p1.grid.every(row => row.every(cell => cell === 0))) {
-        rawAttack += 6;
+        rawAttack += cfg.ALL_CLEAR_BONUS;
         const x = p1Battle.isPlayer1 ? window.innerWidth * 0.35 : window.innerWidth * 0.65;
         arcade.createFloatingText("✨ ALL CLEAR ✨", x, window.innerHeight * 0.35, '#FFD700');
         if (arcade.playAllClear) arcade.playAllClear();
@@ -787,6 +884,13 @@ function handleLock(result, isTSpin = false) {
 
     // Update State (New Piece)
     broadcastIfNetworked(true);
+
+    // Sprint: hitting the line goal ends the run (before any top-out check).
+    if (isSolo() && soloMode === 'sprint' && matchActive &&
+        p1Battle.linesClearedTotal >= SOLO_MODES.sprint.goalLines) {
+        finishSprint();
+        return;
+    }
 
     // Game Over Check - callers (tick / controls) also check p1.gameOver
     // after handleLock returns, but catching it here ensures the state is
@@ -818,7 +922,8 @@ function buildActivePiecePayload() {
         linesSent: p1Battle ? p1Battle.linesSent : 0,
         combo: p1Battle ? p1Battle.combo : 0,
         backToBack: p1Battle ? p1Battle.backToBack : false,
-        linesBank: p1Battle ? p1Battle.totalLinesCleared : 0
+        linesBank: p1Battle ? p1Battle.totalLinesCleared : 0,
+        busterShape: p1.busterShape || null
     };
 }
 
@@ -888,12 +993,16 @@ function tick() {
     }, 50); // High polling rate for precision in foreground, auto-throttles in background
 }
 
-function handleGameOver(toppedOut, overrideResult) {
+const KO_REVEAL_MS = 1100; // how long the knock-out animation shows before results
+let matchEndTime = 0;      // frozen at the KO so delayed results report true time
+
+function handleGameOver(toppedOut, overrideResult, revealDelayMs = 0) {
     // Guard: if the result has already been decided and shown, don't
     // re-enter. Multiple code paths (handleLock, tick, controls) may all
     // detect p1.gameOver and call this; only the first one should act.
     if (!matchActive && resultRecorded) return;
 
+    if (matchActive) matchEndTime = Date.now();
     matchActive = false;
     clearTimeout(tickTimeout);
     controls.clearHeldKeys(); // no phantom auto-repeat into the next match
@@ -903,16 +1012,22 @@ function handleGameOver(toppedOut, overrideResult) {
     // takes priority over the topped-out inference.
     if (overrideResult) {
         if (!resultRecorded) resultRecorded = true;
-        showResultScreen(overrideResult);
+        if (revealDelayMs > 0) setTimeout(() => showResultScreen(overrideResult), revealDelayMs);
+        else showResultScreen(overrideResult);
         return;
     }
 
     if (toppedOut && !resultRecorded) {
         resultRecorded = true;
         if (fb && fb.recordLoss) fb.recordLoss();
+        p1.startKoEffect();
+        arcade.createFloatingText(fb.userId === 'Solo' ? 'GAME OVER' : 'K.O.!',
+            myButtonPrefix === 'p1' ? window.innerWidth * 0.3 : window.innerWidth * 0.7,
+            window.innerHeight * 0.45, '#FF4064');
         // Notify opponent so they record a WIN.
         fb.sendGameState(p1.grid, p1Battle.koCount, p1Battle.pendingGarbage, { game_over: true });
-        showResultScreen("LOSE");
+        // Let the KO grey-out/crumble play before the results card covers it.
+        setTimeout(() => showResultScreen(fb.userId === "Solo" ? "GAME OVER" : "LOSE"), KO_REVEAL_MS);
         return;
     }
 
@@ -929,6 +1044,7 @@ function handleGameOver(toppedOut, overrideResult) {
 function endMatchOnTime() {
     matchActive = false;
     clearTimeout(tickTimeout);
+    if (fb && fb.isCpu) fb.stop();
     controls.clearHeldKeys();
     arcade.stopBattleMusic();
 
@@ -970,6 +1086,19 @@ function endMatchOnTime() {
 // Logic moved to initGame() to ensure fb is defined
 
 
+let sprintResult = null;
+function finishSprint() {
+    const timeMs = Date.now() - startTime;
+    matchActive = false;
+    resultRecorded = true;
+    clearTimeout(tickTimeout);
+    controls.clearHeldKeys();
+    arcade.stopBattleMusic();
+    sprintResult = { timeMs, prevBestMs: loadSoloBest('sprint') };
+    showResultScreen('CLEAR!', `${SOLO_MODES.sprint.goalLines} LINES IN ${fmtClock(timeMs, true)}`);
+    sprintResult = null;
+}
+
 // --- Rematch Logic ---
 document.getElementById('restart-btn').onclick = () => {
     arcade.playClickSound();
@@ -977,6 +1106,11 @@ document.getElementById('restart-btn').onclick = () => {
     if (fb.userId === "Solo") {
         document.getElementById('game-over-screen').classList.add('hidden');
         startCountdown(Date.now() + 3000); // Immediate Restart
+        return;
+    }
+    if (fb.isCpu) {
+        document.getElementById('game-over-screen').classList.add('hidden');
+        startCountdown(Date.now() + 3000, _newSeed()); // fresh pieces, instant rematch
         return;
     }
 
@@ -1020,14 +1154,59 @@ document.getElementById('restart-btn').onclick = () => {
 
 document.getElementById('quit-btn').onclick = () => {
     arcade.playClickSound();
-    location.reload();
+    returnToLobby();
 };
 
-function showResultScreen(result) {
-    document.getElementById('winner-text').innerText = result;
+function showResultScreen(result, subtitle = '') {
+    const winnerEl = document.getElementById('winner-text');
+    winnerEl.innerText = result;
+    const resultClass = {
+        'WIN': 'result-win', 'CLEAR!': 'result-clear',
+        'LOSE': 'result-lose', 'GAME OVER': 'result-lose',
+    }[result] || 'result-draw';
+    winnerEl.classList.remove('result-win', 'result-clear', 'result-lose', 'result-draw');
+    void winnerEl.offsetWidth; // replay the entrance on rematches
+    winnerEl.classList.add(resultClass);
+    const sub = document.getElementById('result-subtitle');
+    if (sub) {
+        sub.textContent = subtitle;
+        sub.classList.toggle('hidden', !subtitle);
+    }
 
     // Populate the stats card from the local match's BattleManager.
     populateStatsCard();
+
+    // Personal best: compare before saving so we can celebrate a new one.
+    const bestEl = document.getElementById('stat-best');
+    const bestLabel = document.querySelector('#stat-best-row .stat-label');
+    const winsEl = document.getElementById('p1-lifetime-wins');
+    let isNewBest = false;
+    if (isSolo() && soloMode === 'sprint') {
+        // Sprint ranks by time (lower is better) and only on a finished run.
+        const prev = sprintResult ? sprintResult.prevBestMs : loadSoloBest('sprint');
+        isNewBest = !!sprintResult && (!prev || sprintResult.timeMs < prev);
+        if (isNewBest) saveSoloBest('sprint', sprintResult.timeMs);
+        const best = isNewBest ? sprintResult.timeMs : prev;
+        if (bestLabel) bestLabel.textContent = 'BEST TIME';
+        if (bestEl) { bestEl.textContent = best ? fmtClock(best, true) : '--'; bestEl.dataset.target = bestEl.textContent; }
+        if (isNewBest && winsEl) winsEl.innerText = fmtClock(sprintResult.timeMs, true);
+    } else {
+        const prevBest = (fb && fb.stats && fb.stats.pb) || 0;
+        isNewBest = score > 0 && score > prevBest;
+        if (isNewBest && fb && fb.updatePB) fb.updatePB(score);
+        if (bestLabel) bestLabel.textContent = 'PERSONAL BEST';
+        if (bestEl) {
+            bestEl.textContent = Math.max(prevBest, score).toLocaleString();
+            bestEl.dataset.target = Math.max(prevBest, score);
+        }
+        if (isNewBest && isSolo() && winsEl) winsEl.innerText = score.toLocaleString();
+    }
+    document.getElementById('new-best-badge')?.classList.toggle('hidden', !isNewBest);
+
+    // Celebrate wins, finished sprints and new records.
+    if (result === 'WIN' || result === 'CLEAR!' || isNewBest) {
+        setTimeout(() => launchConfetti({ count: result === 'WIN' || result === 'CLEAR!' ? 200 : 120 }), 250);
+    }
 
     // Re-trigger the staggered row reveal (so rematches play it again too).
     const card = document.getElementById('stats-card');
@@ -1044,7 +1223,7 @@ function showResultScreen(result) {
 }
 
 function populateStatsCard() {
-    hud.populateStatsCard({ battle: p1Battle, startTime, score });
+    hud.populateStatsCard({ battle: p1Battle, startTime, endTime: matchEndTime || Date.now(), score, capMs: isUntimed() ? Infinity : settings.matchDurationMs });
 }
 
 function updatePowerUpCostsUI() {
@@ -1105,8 +1284,17 @@ const controls = createControls({
     broadcast:        broadcastIfNetworked,
     onLock:           (r, ts) => handleLock(r, ts),
     onGameOver:       (t) => handleGameOver(t),
+    onTogglePause:    () => togglePause(),
 });
 controls.attachListeners();
+controls.bindTouchPad(document.getElementById('touch-pad'));
+controls.bindBoardGestures([document.getElementById('p1-canvas'), document.getElementById('p2-canvas')]);
+
+// Remember that this device is being played by touch so the pad shows
+// even on hybrid laptops whose primary pointer is a mouse.
+window.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') document.body.classList.add('touch-mode');
+}, { passive: true });
 
 // Power-up Tooltip Logic
 const tooltip = document.getElementById('powerup-tooltip');
@@ -1224,6 +1412,8 @@ document.getElementById('create-room-btn').onclick = () => {
         (roomCode) => {
             document.getElementById('room-code-display').innerText = roomCode;
             document.getElementById('create-room-panel').querySelector('h3').innerText = '📡 ROOM READY!';
+            document.getElementById('copy-code-btn').disabled = false;
+            document.getElementById('copy-link-btn').disabled = false;
         },
         // onConnect - opponent joined
         () => {
@@ -1236,6 +1426,7 @@ document.getElementById('create-room-btn').onclick = () => {
                 document.getElementById('connected-panel').classList.remove('hidden');
                 document.getElementById('your-role').innerText = 'You are: Lifedelinquent (Host)';
                 selectedUserId = 'Lifedelinquent';
+                watchConnection();
                 setupP2PReadySystem();
             }, 1000);
         },
@@ -1259,6 +1450,40 @@ document.getElementById('cancel-create-btn').onclick = () => {
     document.getElementById('room-code-display').innerText = '----';
     document.getElementById('host-status').innerText = '⏳ Waiting for opponent...';
     document.getElementById('host-status').style.color = '#FFD700';
+    document.getElementById('copy-code-btn').disabled = true;
+    document.getElementById('copy-link-btn').disabled = true;
+    document.getElementById('copy-feedback').textContent = '';
+    document.getElementById('create-room-panel').querySelector('h3').innerText = '📡 CREATING ROOM...';
+};
+
+// --- Invite helpers: copy the code or a link that auto-joins ---
+async function _copyText(text, label) {
+    const fbEl = document.getElementById('copy-feedback');
+    try {
+        await navigator.clipboard.writeText(text);
+        fbEl.textContent = `✓ ${label} copied!`;
+    } catch (e) {
+        // Clipboard API blocked (insecure context / permissions) - show it
+        // so the player can copy by hand.
+        fbEl.textContent = text;
+    }
+    clearTimeout(_copyText._t);
+    _copyText._t = setTimeout(() => { fbEl.textContent = ''; }, 4000);
+}
+document.getElementById('copy-code-btn').onclick = () => {
+    arcade.playClickSound();
+    if (fb && fb.roomCode) _copyText(fb.roomCode, 'Code');
+};
+document.getElementById('copy-link-btn').onclick = async () => {
+    arcade.playClickSound();
+    if (!fb || !fb.roomCode) return;
+    const link = fb.inviteLink();
+    // Native share sheet on phones; clipboard everywhere else.
+    if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+        try { await navigator.share({ title: 'Tetris Life Battle', text: `Join my room: ${fb.roomCode}`, url: link }); return; }
+        catch (e) { /* cancelled - fall through to copy */ }
+    }
+    _copyText(link, 'Invite link');
 };
 
 document.getElementById('join-room-btn').onclick = () => {
@@ -1287,6 +1512,7 @@ document.getElementById('confirm-join-btn').onclick = () => {
     fb.joinRoom(roomCode,
         // onConnect
         () => {
+            watchConnection();
             document.getElementById('join-error').innerText = '✓ Connected!';
             document.getElementById('join-error').style.color = '#0DFF72';
 
@@ -1296,6 +1522,7 @@ document.getElementById('confirm-join-btn').onclick = () => {
                 document.getElementById('connected-panel').classList.remove('hidden');
                 document.getElementById('your-role').innerText = 'You are: ChronoKoala (Guest)';
                 selectedUserId = 'ChronoKoala';
+                watchConnection();
                 setupP2PReadySystem();
             }, 1000);
         },
@@ -1322,10 +1549,115 @@ document.getElementById('cancel-join-btn').onclick = () => {
     document.getElementById('join-error').innerText = '';
 };
 
-// Auto-uppercase room code input
+// Auto-uppercase room code input (and strip anything that can't be in a code)
 document.getElementById('room-code-input').addEventListener('input', (e) => {
-    e.target.value = e.target.value.toUpperCase();
+    e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    document.getElementById('join-error').innerText = '';
 });
+// Enter submits the code.
+document.getElementById('room-code-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') document.getElementById('confirm-join-btn').click();
+});
+
+// Invite links (?room=ABCD) jump straight into the join flow.
+(function autoJoinFromLink() {
+    const params = new URLSearchParams(window.location.search);
+    const code = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length !== 4) return;
+    // Drop the param so a reload / "back to lobby" doesn't re-join a dead room.
+    history.replaceState(null, '', window.location.pathname);
+    document.getElementById('connection-options').classList.add('hidden');
+    document.getElementById('join-room-panel').classList.remove('hidden');
+    document.getElementById('room-code-input').value = code;
+    document.getElementById('confirm-join-btn').click();
+})();
+
+// --- Connection watch: opponent leaves, room full, link health ---
+let opponentGone = false;
+
+function watchConnection() {
+    if (!fb || !fb.listenToDisconnect) return;
+    if (fb.userId) rememberRole(fb.userId);
+    fb.listenToDisconnect(onOpponentDisconnected);
+    fb.listenToLinkHealth(({ latencyMs, silentForMs }) => {
+        let text = 'PING --';
+        let cls = '';
+        if (silentForMs > 5000) { text = 'CONNECTION UNSTABLE'; cls = 'bad'; }
+        else if (latencyMs !== null) {
+            text = `PING ${latencyMs}ms`;
+            cls = latencyMs < 80 ? 'good' : latencyMs < 180 ? 'ok' : 'bad';
+        }
+        for (const id of ['lobby-ping', 'game-ping']) {
+            const el = document.getElementById(id);
+            if (!el) continue;
+            el.textContent = text;
+            el.className = `net-ping ${cls}`;
+        }
+    });
+}
+
+function onOpponentDisconnected(reason) {
+    if (opponentGone) return;
+    opponentGone = true;
+
+    // An opponent's pause would otherwise leave us frozen with no way out.
+    if (isPaused) {
+        isPaused = false;
+        document.getElementById('pause-overlay').classList.add('hidden');
+        if (arcade.audioCtx) arcade.audioCtx.resume();
+    }
+
+    const inMatch = matchActive && !resultRecorded;
+    if (inMatch) {
+        // Leaving mid-match forfeits.
+        matchActive = false;
+        resultRecorded = true;
+        clearTimeout(tickTimeout);
+        controls.clearHeldKeys();
+        arcade.stopBattleMusic();
+        if (fb && fb.recordWin) fb.recordWin();
+        if (p1Battle) {
+            p1Battle.koCount++;
+            const el = document.getElementById(`${myButtonPrefix}-ko`);
+            if (el) el.innerText = p1Battle.koCount;
+        }
+        showResultScreen('WIN', 'Opponent disconnected - victory by forfeit');
+    }
+
+    // Rematch can't happen any more.
+    const restartBtn = document.getElementById('restart-btn');
+    if (restartBtn) {
+        restartBtn.disabled = true;
+        restartBtn.innerText = 'OPPONENT LEFT';
+    }
+
+    const msg = reason === 'full'
+        ? 'That room already has two players.'
+        : inMatch
+            ? 'Your opponent disconnected. You win by forfeit!'
+            : 'Your opponent left the room.';
+    // During the result screen, let the stats card stay visible a moment.
+    setTimeout(() => showNetBanner(msg), inMatch ? 2500 : 0);
+}
+
+function showNetBanner(text) {
+    document.getElementById('net-banner-text').textContent = text;
+    document.getElementById('net-banner').classList.remove('hidden');
+}
+
+function returnToLobby() {
+    if (fb && fb.destroy) fb.destroy();
+    // A clean reload is the most reliable reset of all match + audio state.
+    window.location.href = window.location.pathname;
+}
+document.getElementById('net-banner-btn').onclick = () => {
+    arcade.playClickSound();
+    returnToLobby();
+};
+document.getElementById('leave-room-btn').onclick = () => {
+    arcade.playClickSound();
+    returnToLobby();
+};
 
 function updateLobbyRecords() {
     hud.updateLobbyRecords(fb);
@@ -1397,10 +1729,10 @@ function setupP2PReadySystem() {
 
         // Switch avatars to angry faces when ready (battle mode!)
         if (p1Avatar) {
-            p1Avatar.src = lifeReady ? 'avatars/brianangry.png' : 'avatars/briannormal.png';
+            p1Avatar.src = lifeReady ? 'avatars/brianangry.webp' : 'avatars/briannormal.webp';
         }
         if (p2Avatar) {
-            p2Avatar.src = chronoReady ? 'avatars/fernandomad.png' : 'avatars/fernandonormal.png';
+            p2Avatar.src = chronoReady ? 'avatars/fernandomad.webp' : 'avatars/fernandonormal.webp';
         }
 
         // If both ready, host triggers match start
@@ -1442,14 +1774,109 @@ document.getElementById('ready-btn').onclick = () => {
     }
 };
 
-// Solo mode from P2P screen
-document.getElementById('select-solo').onclick = () => {
+// --- VS CPU ---
+const ROBOT_AVATAR = 'data:image/svg+xml,' + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+      <rect width="120" height="120" fill="#0b0b1a"/>
+      <line x1="60" y1="14" x2="60" y2="30" stroke="#FFD700" stroke-width="4"/>
+      <circle cx="60" cy="12" r="6" fill="#FF0D72"/>
+      <rect x="22" y="30" width="76" height="62" rx="14" fill="#2a2f45" stroke="#0DC2FF" stroke-width="4"/>
+      <rect x="32" y="44" width="22" height="16" rx="4" fill="#0DFF72"/>
+      <rect x="66" y="44" width="22" height="16" rx="4" fill="#0DFF72"/>
+      <rect x="38" y="72" width="44" height="8" rx="3" fill="#0DC2FF"/>
+      <rect x="10" y="50" width="12" height="22" rx="4" fill="#3a4060"/>
+      <rect x="98" y="50" width="12" height="22" rx="4" fill="#3a4060"/>
+      <rect x="34" y="96" width="52" height="16" rx="4" fill="#2a2f45"/>
+    </svg>`);
+
+function _newSeed() {
+    return Math.floor(Math.random() * 0xFFFFFFFF);
+}
+
+function refreshCpuRecords() {
+    const recs = loadCpuRecords();
+    document.querySelectorAll('[data-rec]').forEach(el => {
+        const r = recs[el.dataset.rec];
+        el.textContent = r && (r.wins || r.losses) ? `${r.wins}W - ${r.losses}L` : 'NEW';
+    });
+}
+
+document.getElementById('select-cpu').onclick = () => {
     arcade.playClickSound();
+    refreshCpuRecords();
+    document.getElementById('connection-options').classList.add('hidden');
+    document.getElementById('cpu-panel').classList.remove('hidden');
+};
+document.getElementById('cancel-cpu-btn').onclick = () => {
+    arcade.playClickSound();
+    document.getElementById('cpu-panel').classList.add('hidden');
+    document.getElementById('connection-options').classList.remove('hidden');
+};
+document.querySelectorAll('#cpu-panel .cpu-level-btn[data-level]').forEach(btn => {
+    btn.addEventListener('click', () => startCpuMatch(btn.dataset.level));
+});
+
+async function startCpuMatch(levelKey) {
+    arcade.playClickSound();
+    fb = new CpuOpponent(levelKey);
+    selectedUserId = fb.userId;
     document.getElementById('p2p-screen').classList.add('hidden');
     document.getElementById('game-container').classList.remove('hidden');
-    initGame('Solo');
-    startCountdown(Date.now() + 3000);
+    document.body.classList.add('vs-cpu');
+
+    const seed = _newSeed();
+    await initGame(fb.userId, seed);
+
+    // Re-label the opponent side as the bot.
+    const botPrefix = myButtonPrefix === 'p1' ? 'p2' : 'p1';
+    const level = CPU_LEVELS[fb.levelKey];
+    document.querySelector(`.${botPrefix}-split .player-name`).innerText = `🤖 CPU · ${level.label}`;
+    const botAvatar = document.getElementById(`${botPrefix}-avatar`);
+    if (botAvatar) { botAvatar.src = ROBOT_AVATAR; botAvatar.alt = 'CPU'; }
+    const botWins = document.getElementById(`${botPrefix}-lifetime-wins`);
+    if (botWins) botWins.innerText = fb.stats.losses || 0; // CPU's wins = your losses
+    const myName = fb.userId === 'Lifedelinquent' ? 'LIFEDELINQUENT' : 'CHRONOKOALA';
+    document.querySelector(`.${myButtonPrefix}-split .player-name`).innerText = `${myName} (YOU)`;
+
+    startCountdown(Date.now() + 3000, seed);
+}
+
+// Solo mode from P2P screen
+function refreshSoloBests() {
+    const fmt = {
+        ultra:   v => v ? `BEST ${v.toLocaleString()}` : 'NEW',
+        sprint:  v => v ? `BEST ${fmtClock(v, true)}` : 'NEW',
+        endless: v => v ? `BEST ${v.toLocaleString()}` : 'NEW',
+    };
+    document.querySelectorAll('[data-solo-rec]').forEach(el => {
+        const mode = el.dataset.soloRec;
+        el.textContent = fmt[mode](loadSoloBest(mode));
+    });
+}
+
+document.getElementById('select-solo').onclick = () => {
+    arcade.playClickSound();
+    refreshSoloBests();
+    document.getElementById('connection-options').classList.add('hidden');
+    document.getElementById('solo-panel').classList.remove('hidden');
 };
+document.getElementById('cancel-solo-btn').onclick = () => {
+    arcade.playClickSound();
+    document.getElementById('solo-panel').classList.add('hidden');
+    document.getElementById('connection-options').classList.remove('hidden');
+};
+document.querySelectorAll('.solo-mode-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+        arcade.playClickSound();
+        soloMode = btn.dataset.mode;
+        document.body.classList.add('solo-' + soloMode);
+        document.getElementById('p2p-screen').classList.add('hidden');
+        document.getElementById('game-container').classList.remove('hidden');
+        // initGame starts the solo countdown itself once the engine exists;
+        // calling startCountdown here too raced it and threw on a missing p1.
+        initGame('Solo');
+    });
+});
 
 // Arcade Button Hover Sounds (Delegated for modern feel and dynamically created buttons)
 document.addEventListener('mouseover', (e) => {
@@ -1560,6 +1987,60 @@ function applyLocalPause(shouldPause, canUnpauseLocal = true) {
 // Global for canUnpause tracking
 let canUnpause = true;
 
+// Solo: tabbing away pauses automatically so you don't come back to a
+// topped-out board. (Multiplayer pauses both players, so it stays manual.)
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden && fb && (fb.userId === 'Solo' || fb.isCpu) && matchActive && !isPaused) {
+        togglePause();
+    }
+});
+
+// --- How-to-play panel ---
+function openHelpPanel() {
+    document.getElementById('help-modal').classList.remove('hidden');
+    arcade.playClickSound();
+}
+function closeHelpPanel() {
+    document.getElementById('help-modal').classList.add('hidden');
+    arcade.playClickSound();
+}
+document.getElementById('how-to-play-btn')?.addEventListener('click', openHelpPanel);
+document.getElementById('help-close')?.addEventListener('click', closeHelpPanel);
+document.querySelector('#help-modal .settings-backdrop')?.addEventListener('click', closeHelpPanel);
+
+// --- Installable app (PWA) ---
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW registration failed:', e));
+    });
+}
+let deferredInstall = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstall = e;
+    document.getElementById('install-btn')?.classList.remove('hidden');
+});
+document.getElementById('install-btn')?.addEventListener('click', async () => {
+    arcade.playClickSound();
+    if (!deferredInstall) return;
+    deferredInstall.prompt();
+    await deferredInstall.userChoice.catch(() => null);
+    deferredInstall = null;
+    document.getElementById('install-btn').classList.add('hidden');
+});
+window.addEventListener('appinstalled', () => document.getElementById('install-btn')?.classList.add('hidden'));
+
+// Lobby: show the solo score to beat under the Solo button.
+(function showSoloBest() {
+    const best = loadSoloBest('ultra');
+    const sprint = loadSoloBest('sprint');
+    const el = document.getElementById('solo-best');
+    const parts = [];
+    if (best > 0) parts.push(`SCORE ${best.toLocaleString()}`);
+    if (sprint > 0) parts.push(`SPRINT ${fmtClock(sprint, true)}`);
+    if (el && parts.length) el.textContent = `BEST: ${parts.join(' · ')}`;
+})();
+
 window.addEventListener('keydown', (e) => {
     // ESC also closes the settings modal - but only if it's the topmost overlay.
     const settingsModal = document.getElementById('settings-modal');
@@ -1567,6 +2048,13 @@ window.addEventListener('keydown', (e) => {
         closeSettingsPanel();
         return;
     }
+    const helpModal = document.getElementById('help-modal');
+    if (e.key === 'Escape' && helpModal && !helpModal.classList.contains('hidden')) {
+        closeHelpPanel();
+        return;
+    }
+    // Typing a room code containing "P" shouldn't toggle pause.
+    if (e.target && e.target.tagName === 'INPUT' && e.target.type === 'text') return;
     if (e.key === 'p' || e.key === 'P' || e.key === 'Escape') {
         togglePause();
     }

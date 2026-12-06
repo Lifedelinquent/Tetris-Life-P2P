@@ -14,10 +14,9 @@ Thumbs.db
 # isn't disturbed but never tracked)
 .firebase/
 
-# Redundant Media (Already in public/music)
+# Loose media in the repo root are local originals; only the copies
+# GitHub Pages serves from docs/ are tracked.
 *.mp3
-!public/music/*.mp3
-!public/loop.mp3
-!public/classic.mp3
-# Sound effects served by GitHub Pages
+!docs/*.mp3
+!docs/music/*.mp3
 !docs/sfx/*.mp3

@@ -213,3 +213,70 @@ export function animateNumber(elId, newVal, opts = {}) {
         el.classList.add('score-pop');
     }
 }
+
+// --- Confetti burst for wins / new records ---
+// A throwaway full-screen canvas: ~180 tumbling paper bits fired from two
+// cannons at the bottom corners, gravity + drag, gone in ~3.5s.
+const CONFETTI_COLORS = ['#FFD93D', '#FF3DF5', '#2EE6F0', '#3DFF7A', '#FF9A2E', '#B65CFF', '#ffffff'];
+
+export function launchConfetti({ count = 180, duration = 3500 } = {}) {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const canvas = document.createElement('canvas');
+    canvas.className = 'confetti-canvas';
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const W = window.innerWidth, H = window.innerHeight;
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    document.body.appendChild(canvas);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    const bits = [];
+    for (let i = 0; i < count; i++) {
+        const fromLeft = i % 2 === 0;
+        const angle = (fromLeft ? -60 : -120) + (Math.random() - 0.5) * 40; // degrees, up and inward
+        const speed = 9 + Math.random() * 11;
+        bits.push({
+            x: fromLeft ? W * 0.08 : W * 0.92,
+            y: H + 10,
+            vx: Math.cos(angle * Math.PI / 180) * speed,
+            vy: Math.sin(angle * Math.PI / 180) * speed * (H / 700),
+            w: 6 + Math.random() * 6,
+            h: 3 + Math.random() * 4,
+            rot: Math.random() * Math.PI,
+            vr: (Math.random() - 0.5) * 0.35,
+            flip: Math.random() * Math.PI,
+            vf: 0.1 + Math.random() * 0.2,
+            color: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
+            delay: Math.random() * 350,
+        });
+    }
+
+    const start = performance.now();
+    function frame(now) {
+        const t = now - start;
+        ctx.clearRect(0, 0, W, H);
+        const fade = t > duration - 600 ? Math.max(0, (duration - t) / 600) : 1;
+        for (const b of bits) {
+            if (t < b.delay) continue;
+            b.vy += 0.32;            // gravity
+            b.vx *= 0.985;           // air drag
+            b.vy *= 0.985;
+            b.x += b.vx + Math.sin((t + b.delay) / 260) * 0.6; // flutter
+            b.y += b.vy;
+            b.rot += b.vr;
+            b.flip += b.vf;
+            ctx.save();
+            ctx.globalAlpha = fade;
+            ctx.translate(b.x, b.y);
+            ctx.rotate(b.rot);
+            ctx.scale(1, Math.cos(b.flip)); // paper tumbling
+            ctx.fillStyle = b.color;
+            ctx.fillRect(-b.w / 2, -b.h / 2, b.w, b.h);
+            ctx.restore();
+        }
+        if (t < duration) requestAnimationFrame(frame);
+        else canvas.remove();
+    }
+    requestAnimationFrame(frame);
+}

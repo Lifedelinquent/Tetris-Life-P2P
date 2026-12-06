@@ -10,6 +10,7 @@ import {
 
 export class P2PHandler {
     static STATS_KEY = STORAGE_STATS_KEY;
+    static SILENCE_TIMEOUT_MS = 12000;
 
     constructor(roomCode = null, isHost = false) {
         this.roomCode = roomCode;
@@ -28,8 +29,38 @@ export class P2PHandler {
         this.lastProcessedBombTime = Date.now();
         this.lastStartTime = 0;
 
+        // Link health: heartbeat round-trip + last time we heard anything.
+        this.latencyMs = null;
+        this.lastHeardAt = 0;
+        this._heartbeat = null;
+        this._disconnectFired = false;
+
         // Stats persistence
         this.stats = this.loadStats();
+    }
+
+    // Shared PeerJS options (one STUN list for both roles).
+    static peerOptions() {
+        return {
+            debug: 1, // Minimal logging
+            config: {
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' },
+                    { urls: 'stun:stun1.l.google.com:19302' },
+                    { urls: 'stun:stun2.l.google.com:19302' },
+                    { urls: 'stun:stun.peerjs.com:3478' }
+                ]
+            }
+        };
+    }
+
+    /** Shareable URL that auto-joins this room when opened. */
+    inviteLink() {
+        const url = new URL(window.location.href);
+        url.search = '';
+        url.hash = '';
+        url.searchParams.set('room', this.roomCode);
+        return url.toString();
     }
 
     // --- Connection Management ---
@@ -61,26 +92,29 @@ export class P2PHandler {
         // Prefix room code to avoid collisions on PeerJS cloud
         const peerId = `tetris-life-${this.roomCode}`;
 
-        this.peer = new Peer(peerId, {
-            debug: 1, // Minimal logging
-            config: {
-                iceServers: [
-                    { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' },
-                    { urls: 'stun:stun2.l.google.com:19302' },
-                    { urls: 'stun:stun.peerjs.com:3478' }
-                ]
-            }
-        });
+        this.peer = new Peer(peerId, P2PHandler.peerOptions());
 
         this.peer.on('open', () => {
             onReady(this.roomCode);
         });
 
         this.peer.on('connection', (conn) => {
-            this.conn = conn;
-            this.setupConnection(conn, onConnect);
+            // One opponent per room: politely refuse late/extra joiners
+            // instead of silently hijacking the live connection.
+            if (this.conn && this.conn.open) {
+                conn.on('open', () => {
+                    conn.send({ type: 'roomFull', payload: {} });
+                    setTimeout(() => conn.close(), 250);
+                });
+                return;
+            }
+            conn.on('open', () => {
+                this.conn = conn;
+                this.setupConnection(conn, onConnect);
+            });
         });
+
+        this._keepSignalingAlive();
 
         this.peer.on('error', (err) => {
             console.error('PeerJS error:', err);
@@ -110,22 +144,19 @@ export class P2PHandler {
         const peerId = `tetris-life-${this.roomCode}-guest-${Date.now()}`;
         const hostId = `tetris-life-${this.roomCode}`;
 
-        this.peer = new Peer(peerId, {
-            debug: 1,
-            config: {
-                iceServers: [
-                    { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' },
-                    { urls: 'stun:stun2.l.google.com:19302' },
-                    { urls: 'stun:stun.peerjs.com:3478' }
-                ]
-            }
-        });
+        this.peer = new Peer(peerId, P2PHandler.peerOptions());
+
+        // If the host never answers (stale code, NAT trouble) don't leave the
+        // guest staring at "Connecting..." forever.
+        const joinTimeout = setTimeout(() => {
+            if (!this.connected) onError(new Error('Could not reach the host. Check the code and try again.'));
+        }, 15000);
 
         this.peer.on('open', () => {
             const conn = this.peer.connect(hostId, { reliable: true });
 
             conn.on('open', () => {
+                clearTimeout(joinTimeout);
                 this.conn = conn;
                 this.setupConnection(conn, onConnect);
             });
@@ -138,10 +169,23 @@ export class P2PHandler {
 
         this.peer.on('error', (err) => {
             console.error('PeerJS error:', err);
+            clearTimeout(joinTimeout);
             if (err.type === 'peer-unavailable') {
                 onError(new Error('Room not found. Check the code and try again.'));
             } else {
                 onError(err);
+            }
+        });
+
+        this._keepSignalingAlive();
+    }
+
+    // Losing the PeerJS signaling socket doesn't affect an open data channel,
+    // but reconnecting keeps the room code claimed and lets errors surface.
+    _keepSignalingAlive() {
+        this.peer.on('disconnected', () => {
+            if (this.peer && !this.peer.destroyed) {
+                try { this.peer.reconnect(); } catch (e) { /* best effort */ }
             }
         });
     }
@@ -151,19 +195,64 @@ export class P2PHandler {
      */
     setupConnection(conn, onConnect) {
         this.connected = true;
+        this.lastHeardAt = Date.now();
 
         conn.on('data', (data) => {
+            this.lastHeardAt = Date.now();
             this.handleMessage(data);
         });
 
-        conn.on('close', () => {
-            this.connected = false;
-            if (this.callbacks.onDisconnect) {
-                this.callbacks.onDisconnect();
-            }
+        conn.on('close', () => this._handleDisconnect('closed'));
+        conn.on('error', (err) => {
+            console.warn('Data channel error:', err);
+            this._handleDisconnect('error');
         });
 
+        // Heartbeat: measures round-trip latency for the HUD and notices
+        // silent drops (network loss doesn't always fire 'close' promptly).
+        clearInterval(this._heartbeat);
+        this._heartbeat = setInterval(() => {
+            if (!this.connected) return;
+            this.send('ping', { t: performance.now() });
+            const silentFor = Date.now() - this.lastHeardAt;
+            if (this.callbacks.onLinkHealth) {
+                this.callbacks.onLinkHealth({ latencyMs: this.latencyMs, silentForMs: silentFor });
+            }
+            // Closing a tab doesn't always fire 'close' (or deliver 'bye')
+            // promptly, so prolonged silence counts as a disconnect. Pages
+            // with live WebRTC are exempt from heavy background throttling,
+            // so a hidden-but-alive opponent still pings every ~2s.
+            if (silentFor > P2PHandler.SILENCE_TIMEOUT_MS) this._handleDisconnect('timeout');
+        }, 2000);
+
+        // Tell the opponent right away when this tab closes, instead of
+        // making them wait for the transport to time out.
+        this._onUnload = () => this.send('bye', {});
+        window.addEventListener('pagehide', this._onUnload);
+        window.addEventListener('beforeunload', this._onUnload);
+
         onConnect();
+    }
+
+    _handleDisconnect(reason) {
+        if (this._disconnectFired) return;
+        this._disconnectFired = true;
+        this.connected = false;
+        clearInterval(this._heartbeat);
+        if (this.callbacks.onDisconnect) this.callbacks.onDisconnect(reason);
+    }
+
+    /** Register a callback for when the opponent leaves or the link dies. */
+    listenToDisconnect(callback) {
+        this.callbacks.onDisconnect = callback;
+        if (this._disconnectFired) callback('closed');
+        return () => { this.callbacks.onDisconnect = null; };
+    }
+
+    /** Periodic link-health updates: { latencyMs, silentForMs }. */
+    listenToLinkHealth(callback) {
+        this.callbacks.onLinkHealth = callback;
+        return () => { this.callbacks.onLinkHealth = null; };
     }
 
     /**
@@ -202,6 +291,20 @@ export class P2PHandler {
                 break;
             case 'matchSettings':
                 this.handleMatchSettings(payload);
+                break;
+            case 'ping':
+                this.send('pong', payload);
+                break;
+            case 'pong':
+                if (payload && typeof payload.t === 'number') {
+                    this.latencyMs = Math.max(0, Math.round(performance.now() - payload.t));
+                }
+                break;
+            case 'bye':
+                this._handleDisconnect('left');
+                break;
+            case 'roomFull':
+                this._handleDisconnect('full');
                 break;
         }
     }
@@ -592,7 +695,16 @@ export class P2PHandler {
     // --- Cleanup ---
 
     destroy() {
-        if (this.conn) this.conn.close();
+        clearInterval(this._heartbeat);
+        if (this._onUnload) {
+            window.removeEventListener('pagehide', this._onUnload);
+            window.removeEventListener('beforeunload', this._onUnload);
+        }
+        this.callbacks = {};
+        if (this.conn) {
+            try { this.send('bye', {}); } catch (e) { /* closing anyway */ }
+            this.conn.close();
+        }
         if (this.peer) this.peer.destroy();
         this.connected = false;
     }

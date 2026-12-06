@@ -1,0 +1,12 @@
+{
+  "name": "tetris-life-p2p",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real-time peer-to-peer block-stacking battles with power-ups.",
+  "type": "module",
+  "scripts": {
+    "start": "npx --yes http-server docs -p 8123 -c-1",
+    "test": "node --test \"tests/*.test.mjs\"",
+    "check": "node --check docs/main.js && node --check docs/tetris.js && node --check docs/battle.js && node --check docs/p2p.js && node --check docs/controls.js && node --check docs/hud.js && node --check docs/vfx.js && node --check docs/settings.js && node --check docs/config.js && node --check docs/arcade_effects.js && node --check docs/cpu.js && node --check docs/sw.js"
+  }
+}

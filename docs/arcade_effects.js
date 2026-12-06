@@ -124,6 +124,7 @@ export class ArcadeManager {
         if (this.canvas) {
             this.canvas.width = window.innerWidth;
             this.canvas.height = window.innerHeight;
+            this._skyCache = null; // rebuilt lazily at the new size
         }
         if (this.effectCanvas) {
             this.effectCanvas.width = window.innerWidth;
@@ -276,41 +277,234 @@ export class ArcadeManager {
         }
     }
 
+    // Floating callouts ("TETRIS!", "COMBO x3", "+38" ...).
+    //  - Snapped to the centre of whichever board is nearest the requested
+    //    x, so they never land on the VS badge between the boards.
+    //  - Stacked in lanes: a new callout that would overlap a live one on
+    //    the same board is pushed up a row instead of piling on top.
+    //  - At most 3 live callouts per board; the oldest makes way.
+    //  - Small number pops (+38) are sized down; big events stay big.
     createFloatingText(text, x, y, color = '#fff') {
+        this._floats = (this._floats || []).filter(f => f.el.isConnected);
+
+        const boards = [...document.querySelectorAll('.main-board-container')]
+            .map(b => b.getBoundingClientRect())
+            .filter(r => r.width > 80 && r.height > 80);
+        let board = null;
+        if (boards.length) {
+            board = boards.reduce((best, r) =>
+                Math.abs(r.left + r.width / 2 - x) < Math.abs(best.left + best.width / 2 - x) ? r : best);
+            x = board.left + board.width / 2;
+            y = Math.min(Math.max(y, board.top + 60), board.bottom - 60);
+        }
+        const laneKey = board ? Math.round(board.left) : 'screen';
+
+        const isNumberPop = /^[+\-]\d+$/.test(String(text).trim());
+        const isBig = /TETRIS|ALL CLEAR|T-SPIN|BOOM|BUSTED|K\.?O/i.test(text);
+        const fontPx = isNumberPop ? 20 : isBig ? 34 : 24;
+        const rowH = fontPx + 18;
+
+        // Rapid score pops (+34, +38 ...) and repeated callouts ("COMBO x2"
+        // twice) reuse one live label instead of stacking: it updates and re-pops.
+        {
+            const existing = this._floats.find(f => f.lane === laneKey && !f.fading && f.el.isConnected &&
+                ((isNumberPop && f.isNumber) || f.el.textContent === String(text)));
+            if (existing) {
+                existing.el.textContent = text;
+                existing.el.style.color = color;
+                existing.el.style.transition = 'transform 0.15s cubic-bezier(0.34, 1.8, 0.64, 1)';
+                existing.el.style.transform = 'translate(-50%, -50%) scale(1.25)';
+                requestAnimationFrame(() => { existing.el.style.transform = 'translate(-50%, -50%) scale(1)'; });
+                existing.restart();
+                return;
+            }
+        }
+
+        // Labels already drifting away make room immediately.
+        for (const f of this._floats) {
+            if (f.lane === laneKey && f.fading) f.el.remove();
+        }
+        this._floats = this._floats.filter(f => f.el.isConnected);
+
+        const live = this._floats.filter(f => f.lane === laneKey);
+        if (live.length >= 3) {
+            const oldest = live.shift();
+            oldest.el.remove();
+        }
+        // Find a free row near the requested y, moving upward.
+        let row = 0;
+        const taken = (yy) => live.some(f => f.el.isConnected && Math.abs(f.y - yy) < rowH);
+        while (taken(y - row * rowH) && row < 6) row++;
+        const finalY = y - row * rowH;
+
         const el = document.createElement('div');
         el.className = 'floating-text';
-        el.innerText = text;
-        el.style.left = x + 'px';
-        el.style.top = y + 'px';
-        el.style.color = color;
-        // Research-based timing: 2.5s for fast-paced games
-        el.style.position = 'absolute';
-        el.style.fontSize = '2.5rem'; // Readable but not overwhelming
-        el.style.fontWeight = 'bold';
-        el.style.fontFamily = "'Press Start 2P', cursive";
-        el.style.textShadow = `0 0 15px ${color}, 0 0 30px ${color}, 2px 2px 0 #000`; // Double glow + shadow
-        el.style.pointerEvents = 'none';
-        el.style.zIndex = '1000';
-        el.style.transition = 'all 2.5s ease-out'; // Research-based 2.5s
-        el.style.transform = 'scale(1.1)'; // Start slightly larger
-        el.style.textAlign = 'center';
-        el.style.whiteSpace = 'nowrap';
-
+        el.textContent = text;
+        Object.assign(el.style, {
+            position: 'fixed',
+            left: x + 'px',
+            top: finalY + 'px',
+            color,
+            fontSize: fontPx + 'px',
+            fontFamily: "'Press Start 2P', cursive",
+            textShadow: `0 0 10px ${color}, 3px 3px 0 #000, -1px -1px 0 #000`,
+            pointerEvents: 'none',
+            zIndex: '140', // above the boards, below the results overlay (150)
+            whiteSpace: 'nowrap',
+            textAlign: 'center',
+            transform: 'translate(-50%, -50%) scale(0.4)',
+            opacity: '0',
+            transition: 'transform 0.18s cubic-bezier(0.34, 1.8, 0.64, 1), opacity 0.12s',
+        });
         document.body.appendChild(el);
+        const rec = { el, lane: laneKey, y: finalY, isNumber: isNumberPop, fading: false };
+        this._floats.push(rec);
 
-        // Pop effect: short delay, then fade while rising
-        setTimeout(() => {
-            el.style.transform = 'translateY(-80px) scale(0.9)';
-            el.style.opacity = '0';
-        }, 300); // 300ms delay before fade starts
+        // Pop in, hold, then drift up and fade.
+        requestAnimationFrame(() => {
+            el.style.opacity = '1';
+            el.style.transform = 'translate(-50%, -50%) scale(1)';
+        });
+        const hold = isBig ? 900 : 550;
+        rec.restart = () => {
+            clearTimeout(rec.fadeTimer);
+            clearTimeout(rec.removeTimer);
+            rec.fading = false;
+            el.style.opacity = '1';
+            rec.fadeTimer = setTimeout(() => {
+                rec.fading = true;
+                el.style.transition = 'transform 1.1s ease-in, opacity 1.1s ease-in';
+                el.style.transform = 'translate(-50%, calc(-50% - 60px)) scale(0.92)';
+                el.style.opacity = '0';
+            }, hold);
+            rec.removeTimer = setTimeout(() => el.remove(), hold + 1200);
+        };
+        rec.restart();
+    }
 
-        setTimeout(() => el.remove(), 3000); // Remove after 3s total
+    // --- Synthwave backdrop: sky + striped sun (cached) and a scrolling
+    //     perspective grid floor (drawn per frame) ---
+
+    _buildSkyCache() {
+        const W = this.canvas.width, H = this.canvas.height;
+        const c = document.createElement('canvas');
+        c.width = W; c.height = H;
+        const g = c.getContext('2d');
+        const hY = Math.round(H * 0.62);
+        this._horizonY = hY;
+
+        // Sky
+        const sky = g.createLinearGradient(0, 0, 0, hY);
+        sky.addColorStop(0, '#04030d');
+        sky.addColorStop(0.55, '#120628');
+        sky.addColorStop(1, '#3a0b4a');
+        g.fillStyle = sky;
+        g.fillRect(0, 0, W, hY);
+
+        // Floor
+        const floor = g.createLinearGradient(0, hY, 0, H);
+        floor.addColorStop(0, '#1a0526');
+        floor.addColorStop(1, '#030208');
+        g.fillStyle = floor;
+        g.fillRect(0, hY, W, H - hY);
+
+        // Stars (fixed field, denser near the top)
+        for (let i = 0; i < Math.round(W * H / 6000); i++) {
+            const x = Math.random() * W;
+            const y = Math.pow(Math.random(), 1.6) * hY * 0.9;
+            g.globalAlpha = 0.25 + Math.random() * 0.6;
+            g.fillStyle = Math.random() < 0.15 ? '#9fe8ff' : '#ffffff';
+            g.fillRect(x, y, Math.random() < 0.1 ? 2 : 1, Math.random() < 0.1 ? 2 : 1);
+        }
+        g.globalAlpha = 1;
+
+        // Sun: gradient disc sitting on the horizon, with the classic
+        // horizontal slices cut out of its lower half.
+        const r = Math.min(W, H) * 0.17;
+        const cx = W / 2, cy = hY - r * 0.35;
+        const sun = document.createElement('canvas');
+        sun.width = Math.ceil(r * 2 + 4); sun.height = Math.ceil(r * 2 + 4);
+        const sg = sun.getContext('2d');
+        const grad = sg.createLinearGradient(0, 0, 0, r * 2);
+        grad.addColorStop(0, '#FFE66D');
+        grad.addColorStop(0.45, '#FF8A5B');
+        grad.addColorStop(1, '#FF2BD6');
+        sg.fillStyle = grad;
+        sg.beginPath();
+        sg.arc(r + 2, r + 2, r, 0, Math.PI * 2);
+        sg.fill();
+        sg.globalCompositeOperation = 'destination-out';
+        for (let i = 0; i < 7; i++) {
+            const y = r + 2 + r * 0.15 + i * (r * 0.13);
+            sg.fillRect(0, y, sun.width, 2 + i * 1.6);
+        }
+        g.save();
+        g.shadowColor = '#FF2BD6';
+        g.shadowBlur = r * 0.6;
+        g.beginPath();
+        g.rect(0, 0, W, hY); // the horizon hides the bottom of the sun
+        g.clip();
+        g.drawImage(sun, cx - r - 2, cy - r - 2);
+        g.restore();
+
+        // Horizon glow line
+        const hz = g.createLinearGradient(0, 0, W, 0);
+        hz.addColorStop(0, 'rgba(255,43,214,0)');
+        hz.addColorStop(0.5, 'rgba(255,43,214,0.95)');
+        hz.addColorStop(1, 'rgba(255,43,214,0)');
+        g.fillStyle = hz;
+        g.fillRect(0, hY - 1, W, 2);
+
+        this._skyCache = c;
+    }
+
+    _drawSynthwave(ctx, now) {
+        const W = this.canvas.width, H = this.canvas.height;
+        if (!this._skyCache || this._skyCache.width !== W || this._skyCache.height !== H) this._buildSkyCache();
+        ctx.drawImage(this._skyCache, 0, 0);
+
+        const hY = this._horizonY;
+        const reduce = this._reduceMotion ??= window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        // Scroll the floor toward the viewer (slower while a match is on).
+        const speed = document.body.classList.contains('in-game') ? 0.00012 : 0.0005;
+        const phase = reduce ? 0 : (now * speed) % 1;
+
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 60, 220, 0.75)';
+        ctx.lineWidth = 1.5;
+        ctx.shadowColor = '#FF2BD6';
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        // Horizontal rungs: depth d -> screen y via 1/d perspective.
+        for (let i = 1; i < 26; i++) {
+            const d = i - phase;
+            if (d < 0.9) continue;
+            const y = hY + (H - hY) * (1.1 / d);
+            if (y > H) continue;
+            ctx.moveTo(0, y);
+            ctx.lineTo(W, y);
+        }
+        // Rails converging on the vanishing point.
+        const rails = 22;
+        for (let i = -rails; i <= rails; i++) {
+            const xBottom = W / 2 + (i / rails) * W * 1.6;
+            ctx.moveTo(W / 2 + (xBottom - W / 2) * 0.02, hY);
+            ctx.lineTo(xBottom, H);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Fade the grid into the horizon haze.
+        const haze = ctx.createLinearGradient(0, hY, 0, hY + (H - hY) * 0.35);
+        haze.addColorStop(0, 'rgba(58, 11, 74, 0.95)');
+        haze.addColorStop(1, 'rgba(58, 11, 74, 0)');
+        ctx.fillStyle = haze;
+        ctx.fillRect(0, hY, W, (H - hY) * 0.35);
     }
 
     animate() {
         if (this.ctx) {
-            this.ctx.fillStyle = 'rgba(15, 15, 22, 0.25)';
-            this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+            this._drawSynthwave(this.ctx, performance.now());
 
             this.tetrominos.forEach((t, i) => {
                 t.y += t.speed;
