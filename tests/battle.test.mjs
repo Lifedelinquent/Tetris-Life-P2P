@@ -105,3 +105,64 @@ test('bombs pushed off the top are dropped along with their timers', () => {
     assert.equal(engine.activeBombs.length, 0);
     assert.equal(battle._bombTimers.length, 0);
 });
+
+test('countering also cancels the queued garbage rows, oldest first', () => {
+    const { battle } = setup();
+    battle.receiveGarbage(2);
+    battle.receiveGarbage(3);
+    battle.counterAttack(3); // cancels all of burst 1 and 1 row of burst 2
+    assert.equal(battle.pendingGarbage, 2);
+    assert.equal(battle.pendingGarbageQueue.length, 1);
+    assert.equal(battle.pendingGarbageQueue[0].lines, 2);
+    battle.counterAttack(5);
+    assert.equal(battle.pendingGarbage, 0);
+    assert.equal(battle.pendingGarbageQueue.length, 0);
+    assert.equal(battle._lastDotTickTime, 0, 'DoT timer stops once nothing is pending');
+});
+
+test('new garbage does not restart a running DoT timer', () => {
+    const { battle } = setup();
+    battle.receiveGarbage(2);
+    battle._dotElapsedMs = 1500;
+    const tick = battle._lastDotTickTime;
+    battle.receiveGarbage(1);
+    assert.equal(battle._dotElapsedMs, 1500);
+    assert.equal(battle._lastDotTickTime, tick);
+});
+
+test('resyncTimers drops paused time from bombs and the DoT timer', () => {
+    const { battle } = setup();
+    battle.receiveGarbage(2);
+    battle._lastDotTickTime = Date.now() - 60000;
+    battle._bombTimers.push({ id: 1, remainingMs: 5000, lastTickTime: Date.now() - 60000 });
+    battle.resyncTimers();
+    battle.updateBombs();
+    assert.ok(battle._bombTimers[0].remainingMs > 4900, 'bomb kept its remaining time');
+    assert.ok(Date.now() - battle._lastDotTickTime < 1000);
+});
+
+test('5+ line clears count as a Tetris and keep back-to-back', () => {
+    const { battle } = setup();
+    battle.calculateAttack(4, null);
+    assert.equal(battle.calculateAttack(5, null), 4 + 1 + 1); // base 4, combo 2, b2b
+    assert.equal(battle.backToBack, true);
+    battle.onLineClear(5);
+    assert.equal(battle.tetrises, 1);
+});
+
+test('power-up costs follow settings live', async () => {
+    const { settings } = await import('../docs/settings.js');
+    const { battle } = setup();
+    const old = settings.shieldCost;
+    try {
+        settings.shieldCost = 7;
+        assert.equal(battle.SHIELD_COST, 7);
+        battle.totalLinesCleared = 6;
+        assert.equal(battle.usePowerUp('shield'), false);
+        battle.totalLinesCleared = 7;
+        assert.equal(battle.usePowerUp('shield'), true);
+        assert.equal(battle.totalLinesCleared, 0);
+    } finally {
+        settings.shieldCost = old;
+    }
+});

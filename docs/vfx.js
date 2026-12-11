@@ -36,8 +36,12 @@ export function flashScreen(kind = 'default') {
     if (!flash) return;
     flash.style.background = FLASH_COLORS[kind] || '#fff';
     flash.classList.add('flash');
-    setTimeout(() => flash.classList.remove('flash'), 70);
+    // Back-to-back flashes restart the timer instead of an earlier one
+    // cutting the newer flash short.
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => flash.classList.remove('flash'), 70);
 }
+let flashTimer = 0;
 
 // --- Power-up activation effects ---
 // Each effect attaches a self-cleaning DOM element inside a player's
@@ -119,40 +123,45 @@ export function playBombFlyFX(senderSide) {
     const sr = senderBoard.getBoundingClientRect();
     const or = oppBoard.getBoundingClientRect();
 
+    const x0 = sr.left + sr.width / 2, y0 = sr.top + sr.height / 2;
+    const x1 = or.left + or.width / 2, y1 = or.top + or.height / 2;
+
     const wrap = document.createElement('div');
     wrap.className = 'fx-bomb-flying-wrap';
-    wrap.style.left = `${sr.left + sr.width / 2}px`;
-    wrap.style.top  = `${sr.top + sr.height / 2}px`;
     const inner = document.createElement('div');
     inner.className = 'fx-bomb-flying';
     inner.textContent = '💣';
     wrap.appendChild(inner);
+    const place = (x, y) => { wrap.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`; };
+    place(x0, y0);
     document.body.appendChild(wrap);
 
-    requestAnimationFrame(() => {
-        wrap.style.left = `${or.left + or.width / 2}px`;
-        wrap.style.top  = `${or.top + or.height / 2}px`;
-    });
-    setTimeout(() => wrap.remove(), 850);
-
-    // Sparkle trail: drop a tiny pink particle at the bomb's current screen
-    // position every 30ms over the 750ms flight. Each sparkle fades and
-    // floats slightly upward, giving the projectile a real sense of motion.
-    const startTime = performance.now();
-    const sparkleInterval = setInterval(() => {
-        const elapsed = performance.now() - startTime;
-        if (elapsed >= 720) {
-            clearInterval(sparkleInterval);
-            return;
+    // Fly with transform only, and work out the position from the easing
+    // instead of measuring the element (which forced a layout every 30ms).
+    // Sparkle trail: a tiny pink particle at the bomb's position every
+    // ~30ms; each fades and floats slightly upward.
+    const FLIGHT_MS = 750;
+    const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+    const start = performance.now();
+    let lastSparkle = -Infinity;
+    const step = (now) => {
+        const t = Math.min(1, (now - start) / FLIGHT_MS);
+        const k = ease(t);
+        const x = x0 + (x1 - x0) * k, y = y0 + (y1 - y0) * k;
+        place(x, y);
+        if (now - start < 720 && now - lastSparkle >= 30) {
+            lastSparkle = now;
+            const sparkle = document.createElement('div');
+            sparkle.className = 'fx-bomb-sparkle';
+            sparkle.style.left = `${x + (Math.random() * 30 - 15)}px`;
+            sparkle.style.top  = `${y + (Math.random() * 30 - 15)}px`;
+            document.body.appendChild(sparkle);
+            setTimeout(() => sparkle.remove(), 600);
         }
-        const rect = wrap.getBoundingClientRect();
-        const sparkle = document.createElement('div');
-        sparkle.className = 'fx-bomb-sparkle';
-        sparkle.style.left = `${rect.left + rect.width / 2 + (Math.random() * 30 - 15)}px`;
-        sparkle.style.top  = `${rect.top  + rect.height / 2 + (Math.random() * 30 - 15)}px`;
-        document.body.appendChild(sparkle);
-        setTimeout(() => sparkle.remove(), 600);
-    }, 30);
+        if (t < 1) requestAnimationFrame(step);
+        else setTimeout(() => wrap.remove(), 100);
+    };
+    requestAnimationFrame(step);
 }
 
 export function playBusterFX(side) {
@@ -253,19 +262,24 @@ export function launchConfetti({ count = 180, duration = 3500 } = {}) {
     }
 
     const start = performance.now();
+    let last = start;
     function frame(now) {
         const t = now - start;
+        // Physics constants are per 60 Hz frame; scale by the real frame time.
+        const dt = Math.min((now - last) / (1000 / 60), 3);
+        last = now;
+        const drag = Math.pow(0.985, dt);
         ctx.clearRect(0, 0, W, H);
         const fade = t > duration - 600 ? Math.max(0, (duration - t) / 600) : 1;
         for (const b of bits) {
             if (t < b.delay) continue;
-            b.vy += 0.32;            // gravity
-            b.vx *= 0.985;           // air drag
-            b.vy *= 0.985;
-            b.x += b.vx + Math.sin((t + b.delay) / 260) * 0.6; // flutter
-            b.y += b.vy;
-            b.rot += b.vr;
-            b.flip += b.vf;
+            b.vy += 0.32 * dt;       // gravity
+            b.vx *= drag;            // air drag
+            b.vy *= drag;
+            b.x += (b.vx + Math.sin((t + b.delay) / 260) * 0.6) * dt; // flutter
+            b.y += b.vy * dt;
+            b.rot += b.vr * dt;
+            b.flip += b.vf * dt;
             ctx.save();
             ctx.globalAlpha = fade;
             ctx.translate(b.x, b.y);

@@ -38,7 +38,14 @@ const DEFAULTS = {
     colorBusterCost: cfg.COLOR_BUSTER_COST,
 };
 
+// No localStorage under Node (tests) or with storage blocked.
+const hasStorage = () => {
+    try { return typeof localStorage !== 'undefined' && localStorage !== null; }
+    catch { return false; }
+};
+
 function _loadSaved() {
+    if (!hasStorage()) return {};
     try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw) return JSON.parse(raw);
@@ -51,11 +58,13 @@ function _loadSaved() {
 // Migrate the standalone volume keys (Phase 0 #21) into the new bag so
 // users don't lose their saved volumes on the first run with this code.
 function _migrateLegacyVolumes(obj) {
+    if (!hasStorage()) return obj;
     try {
-        const m = localStorage.getItem(cfg.STORAGE_MUSIC_VOL);
-        if (m !== null && obj.musicVol === undefined) obj.musicVol = parseFloat(m);
-        const s = localStorage.getItem(cfg.STORAGE_SFX_VOL);
-        if (s !== null && obj.sfxVol === undefined) obj.sfxVol = parseFloat(s);
+        // Only take values that parse to real numbers; NaN would silence audio.
+        const m = parseFloat(localStorage.getItem(cfg.STORAGE_MUSIC_VOL));
+        if (Number.isFinite(m) && obj.musicVol === undefined) obj.musicVol = m;
+        const s = parseFloat(localStorage.getItem(cfg.STORAGE_SFX_VOL));
+        if (Number.isFinite(s) && obj.sfxVol === undefined) obj.sfxVol = s;
     } catch {}
     return obj;
 }
@@ -64,6 +73,7 @@ const saved = _migrateLegacyVolumes(_loadSaved());
 export const settings = { ...DEFAULTS, ...saved };
 
 export function saveSettings() {
+    if (!hasStorage()) return;
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch (e) {

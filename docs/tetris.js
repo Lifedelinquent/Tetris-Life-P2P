@@ -38,6 +38,86 @@ export const COLORS = {
     'BUSTER': '#ffffff' // Color Buster - glowing white/rainbow
 };
 
+// Every piece in all four rotations, computed once. Read-only: collide()
+// and the ghost loop call getRotatedMatrix many times a frame, and cloning
+// and rotating arrays each time was a steady source of garbage.
+export const ROTATED_PIECES = {};
+for (const [type, base] of Object.entries(PIECES)) {
+    const rotations = [];
+    let m = base.map(row => [...row]);
+    for (let r = 0; r < 4; r++) {
+        rotations.push(Object.freeze(m.map(row => Object.freeze(row))));
+        const prev = m;
+        m = prev[0].map((_, col) => prev.map(row => row[col]).reverse());
+    }
+    ROTATED_PIECES[type] = rotations;
+}
+
+// Pre-rendered beveled cubes, keyed by size + color. Drawing a cube is a
+// gradient plus ~11 fill calls; blitting a cached sprite is one drawImage.
+// Only fixed (hex) colors are cached; animated hsl() colors draw directly.
+const CUBE_SPRITE_LIMIT = 256;
+const cubeSprites = new Map();
+function getCubeSprite(size, color) {
+    if (typeof color !== 'string' || color[0] !== '#') return null;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
+    const key = `${size}|${color}`;
+    let sprite = cubeSprites.get(key);
+    if (sprite) return sprite;
+    const c = document.createElement('canvas');
+    c.width = size; c.height = size;
+    const g = c.getContext && c.getContext('2d');
+    if (!g) return null;
+    paintBeveledCube(g, 0, 0, size, color);
+    if (cubeSprites.size >= CUBE_SPRITE_LIMIT) cubeSprites.clear();
+    cubeSprites.set(key, c);
+    return c;
+}
+
+// Shared beveled-cube painter. Works for any base color (hex, hsl)
+// because the highlight/shadow are rgba overlays that don't need to know
+// the source color space.
+function paintBeveledCube(ctx, px, py, size, baseColor) {
+    const bevel = Math.max(2, Math.floor(size / 10));
+
+    // Main fill
+    ctx.fillStyle = baseColor;
+    ctx.fillRect(px, py, size, size);
+
+    // Glossy curved highlight: a vertical white-to-transparent gradient
+    // centered on the upper third gives the cube a soft sheen.
+    const gloss = ctx.createLinearGradient(px, py, px, py + size);
+    gloss.addColorStop(0,    'rgba(255, 255, 255, 0.38)');
+    gloss.addColorStop(0.45, 'rgba(255, 255, 255, 0.05)');
+    gloss.addColorStop(0.55, 'rgba(0, 0, 0, 0)');
+    gloss.addColorStop(1,    'rgba(0, 0, 0, 0.30)');
+    ctx.fillStyle = gloss;
+    ctx.fillRect(px, py, size, size);
+
+    // Crisp top + left edge highlight to keep the bevel "lip" reading.
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.fillRect(px, py, size, 1);
+    ctx.fillRect(px, py, 1, size);
+
+    // Bottom + right shadow edge.
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+    ctx.fillRect(px, py + size - 1, size, 1);
+    ctx.fillRect(px + size - 1, py, 1, size);
+
+    // Inner bevel band (the chunky rim) - top/left lighter, bot/right darker
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.fillRect(px + 1, py + 1, size - 2, bevel - 1);
+    ctx.fillRect(px + 1, py + 1, bevel - 1, size - 2);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    ctx.fillRect(px + 1, py + size - bevel, size - 2, bevel - 1);
+    ctx.fillRect(px + size - bevel, py + 1, bevel - 1, size - 2);
+
+    // Crisp 1px keyline so adjacent blocks read as separate cubes
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px + 0.5, py + 0.5, size - 1, size - 1);
+}
+
 // SRS Wall Kick Data
 const WALL_KICKS = {
     'standard': [
@@ -53,6 +133,23 @@ const WALL_KICKS = {
         [[0, 0], [1, 0], [-2, 0], [1, -2], [-2, 1]]
     ]
 };
+
+// The Color Buster removes the color it touches most. Ties go to a fixed
+// color order so the on-board preview always matches what gets removed.
+const BUSTER_TIE_ORDER = ['I', 'J', 'L', 'O', 'S', 'T', 'Z'].map(t => COLORS[t]);
+function pickBusterColor(touchedColors) {
+    let best = null;
+    let bestCount = 0;
+    let bestRank = Infinity;
+    for (const [hexColor, count] of Object.entries(touchedColors)) {
+        const rank = BUSTER_TIE_ORDER.indexOf(hexColor);
+        const r = rank === -1 ? BUSTER_TIE_ORDER.length : rank;
+        if (count > bestCount || (count === bestCount && r < bestRank)) {
+            best = hexColor; bestCount = count; bestRank = r;
+        }
+    }
+    return best;
+}
 
 export class TetrisEngine {
     constructor(canvas, nextCanvas, holdCanvas, seed = null) {
@@ -164,64 +261,68 @@ export class TetrisEngine {
         this.groundedAtMs = null;
         this.lockResetsUsed = 0;
 
-        // Check Danger Mode (if highest block is above row 5)
-        let highestY = ROWS;
-        // Scan grid for highest block
-        for (let y = 0; y < ROWS; y++) {
-            if (this.grid[y].some(val => val !== 0)) {
-                highestY = y;
-                break;
-            }
-        }
-
-        // Find container via canvas parent (assuming .main-board-container)
-        const container = this.canvas.parentElement;
-        if (container) {
-            if (highestY < 6) { // Top 6 rows populated
-                container.classList.add('danger-mode');
-            } else {
-                container.classList.remove('danger-mode');
-            }
-        }
+        this.updateDangerMode();
 
         if (this.collide()) {
             this.gameOver = true;
         }
     }
 
-    rotate(dir) {
-        // O-piece and BOMB (which uses the O-piece shape) should never rotate.
-        if (this.currentPiece === 'O' || this.currentPiece === 'BOMB') return;
+    // Danger mode (board glow + panic music) when the stack reaches the top
+    // 6 rows. Also called for the opponent's board when their grid arrives.
+    updateDangerMode() {
+        if (this.headless) return;
+        let highestY = ROWS;
+        for (let y = 0; y < ROWS; y++) {
+            if (this.grid[y] && this.grid[y].some(val => val !== 0)) {
+                highestY = y;
+                break;
+            }
+        }
+        const container = this.canvas && this.canvas.parentElement;
+        if (container) container.classList.toggle('danger-mode', highestY < 6);
+    }
 
-        // LIGHTNING_I uses the same kick table as I.
+    // Returns true if the piece rotated.
+    rotate(dir) {
+        // O-piece and BOMB (which uses the O-piece shape) should never rotate,
+        // nor should a Color Buster shaped like an O.
+        const shape = this._shapeType();
+        if (shape === 'O' || shape === 'BOMB') return false;
 
         const oldRotation = this.rotation;
         this.rotation = (this.rotation + dir + 4) % 4;
-        const matrix = this.getRotatedMatrix(this.currentPiece, this.rotation);
 
-        const kicks = (this.currentPiece === 'I' || this.currentPiece === 'LIGHTNING_I') ? WALL_KICKS['I'] : WALL_KICKS['standard'];
+        // LIGHTNING_I (and an I-shaped buster) use the I kick table.
+        const kicks = (shape === 'I' || shape === 'LIGHTNING_I') ? WALL_KICKS['I'] : WALL_KICKS['standard'];
         const kickIndex = dir === 1 ? oldRotation : this.rotation;
         const kickSet = kicks[kickIndex];
 
+        // The table lists clockwise kicks (rotation r -> r+1). Rotating back
+        // the other way (r+1 -> r) uses the same row with the signs flipped.
+        const sign = dir === 1 ? 1 : -1;
         for (let i = 0; i < kickSet.length; i++) {
-            const [dx, dy] = kickSet[i];
+            const dx = kickSet[i][0] * sign;
+            const dy = kickSet[i][1] * sign;
             this.pos.x += dx;
             this.pos.y -= dy;
             if (!this.collide()) {
                 this.lastMoveWasRotation = true;
-                return;
+                return true;
             }
             this.pos.x -= dx;
             this.pos.y += dy;
         }
 
         this.rotation = oldRotation;
+        return false;
     }
 
     // 180° rotation with a small kick list (floor, then sideways, then up).
     // Returns true if the rotation succeeded.
     rotate180() {
-        if (this.currentPiece === 'O' || this.currentPiece === 'BOMB') return false;
+        const shape = this._shapeType();
+        if (shape === 'O' || shape === 'BOMB') return false;
         const oldRotation = this.rotation;
         const oldPos = { ...this.pos };
         this.rotation = (this.rotation + 2) % 4;
@@ -301,29 +402,22 @@ export class TetrisEngine {
         return pointingFilled === 2 ? 'full' : 'mini';
     }
 
+    // The piece's cells in the given rotation. Returns a shared, frozen
+    // matrix from ROTATED_PIECES: read it, never modify it.
     getRotatedMatrix(type, rotation) {
-        try {
-            // BUSTER uses its assigned random shape, not a fixed shape
-            const actualType = (type === 'BUSTER' && this.busterShape) ? this.busterShape : type;
-            let matrix = PIECES[actualType];
-
-            if (!matrix) {
-                console.warn(`getRotatedMatrix invalid type: ${type}, actual: ${actualType}`);
-                // Fallback to I piece if everything fails, or 1x1
-                matrix = PIECES['I'] || [[1]];
-            }
-
-            // Clone matrix to avoid reference issues
-            matrix = matrix.map(row => [...row]);
-
-            for (let i = 0; i < rotation; i++) {
-                matrix = matrix[0].map((_, colIndex) => matrix.map(row => row[colIndex]).reverse());
-            }
-            return matrix;
-        } catch (e) {
-            console.error('getRotatedMatrix CRASH:', e);
-            return [[1]];
+        // BUSTER uses its assigned random shape, not a fixed shape
+        const actualType = (type === 'BUSTER' && this.busterShape) ? this.busterShape : type;
+        let set = ROTATED_PIECES[actualType];
+        if (!set) {
+            console.warn(`getRotatedMatrix invalid type: ${type}, actual: ${actualType}`);
+            set = ROTATED_PIECES.I;
         }
+        return set[((rotation % 4) + 4) % 4];
+    }
+
+    // The shape this piece really has (a BUSTER takes a normal piece's shape).
+    _shapeType() {
+        return this.currentPiece === 'BUSTER' && this.busterShape ? this.busterShape : this.currentPiece;
     }
 
     collide() {
@@ -427,23 +521,11 @@ export class TetrisEngine {
             });
         });
 
-        let maxCount = 0;
-        let targetColors = [];
-        for (const [hexColor, count] of Object.entries(touchedColors)) {
-            if (count > maxCount) {
-                maxCount = count;
-                targetColors = [hexColor];
-            } else if (count === maxCount) {
-                targetColors.push(hexColor);
-            }
-        }
-
-        if (targetColors.length === 0) {
+        const targetHexColor = pickBusterColor(touchedColors);
+        if (!targetHexColor) {
             // Fizzle: no neighbors. Caller (BattleManager) will refund the cost.
             return { busted: false, removed: 0, color: null };
         }
-
-        const targetHexColor = targetColors[Math.floor(this.rng() * targetColors.length)];
 
         let removedCount = 0;
         let particlesSpawned = 0;
@@ -588,6 +670,7 @@ export class TetrisEngine {
     }
 
     spawnBlockEffect(x, y, color, intensity) {
+        if (this.headless) return;
         // Intensity 1: Dissolve (Fade out in place)
         // Intensity 2: Crumble (Break into chunks, gravity)
         // Intensity 3: Shatter (High velocity debris)
@@ -620,7 +703,7 @@ export class TetrisEngine {
             // Shatter (8-12 Chunks) - 1.2-1.5s for bigger clears
             const count = intensity === 3 ? 8 : 16;
             const speed = intensity === 3 ? 8 : 15;
-            const lifespan = intensity === 4 ? 1.5 : 1.2; // Tetris gets longer celebration
+            const lifespan = intensity >= 4 ? 1.5 : 1.2; // Tetris gets longer celebration
             for (let i = 0; i < count; i++) {
                 this.particles.push({
                     x: x + BLOCK_SIZE / 2,
@@ -628,9 +711,9 @@ export class TetrisEngine {
                     vx: (Math.random() - 0.5) * speed,
                     vy: (Math.random() - 0.5) * speed,
                     life: lifespan, decay: 0.016 + Math.random() * 0.008, // ~1.2-1.5s
-                    color: intensity === 4 ? '#FFF' : color, // Flash white for Tetris
+                    color: intensity >= 4 ? '#FFF' : color, // Flash white for Tetris
                     size: Math.random() * 10 + 5,
-                    type: 'particle', gravity: intensity === 4 ? 0.1 : 0.4
+                    type: 'particle', gravity: intensity >= 4 ? 0.1 : 0.4
                 });
             }
         }
@@ -668,7 +751,7 @@ export class TetrisEngine {
             // Special FX
             const cx = (COLS * BLOCK_SIZE) / 2;
             const cy = rowsToClear[0] * BLOCK_SIZE;
-            if (intensity === 4) this.spawnText("TETRIS!", cx - 100, cy, '#0DFF72');
+            if (intensity >= 4) this.spawnText("TETRIS!", cx - 100, cy, '#0DFF72');
             else if (intensity === 3) this.spawnText("TRIPLE", cx - 80, cy, '#F538FF');
 
             // Bomb defused message
@@ -744,6 +827,10 @@ export class TetrisEngine {
         this.pos.y--;
         cellsDropped--; // last increment was the colliding step
 
+        // A T-spin only counts if the piece didn't fall after its last
+        // rotation; dropping rows first makes the last move a drop.
+        const tSpinKind = cellsDropped > 0 ? null : this.isTSpin();
+
         // Hard-drop streak: per column, from where the piece was to where it lands.
         if (this.fx && cellsDropped > 0) {
             const matrix = this.getRotatedMatrix(this.currentPiece, this.rotation);
@@ -764,17 +851,19 @@ export class TetrisEngine {
         const result = this.lockPiece();
         result.cellsDropped = Math.max(0, cellsDropped);
         result.wasHardDrop = true;
+        result.tSpinKind = tSpinKind;
         return result;
     }
 
+    // Returns true if the hold happened.
     hold() {
-        if (!this.canHold) return;
+        if (!this.canHold) return false;
 
         // BOMB, BUSTER, and LIGHTNING_I pieces cannot be held.
         // Bombs need time-pressure; busters need positional commitment;
         // Lightning I-pieces were paid for with lines — holding them
         // would let the player bank free I-pieces indefinitely.
-        if (this.currentPiece === 'BOMB' || this.currentPiece === 'BUSTER' || this.currentPiece === 'LIGHTNING_I') return;
+        if (this.currentPiece === 'BOMB' || this.currentPiece === 'BUSTER' || this.currentPiece === 'LIGHTNING_I') return false;
 
         if (this.holdPiece) {
             const temp = this.currentPiece;
@@ -799,6 +888,7 @@ export class TetrisEngine {
         }
         this.canHold = false;
         this.renderHold();
+        return true;
     }
 
     // Draw a piece preview centred in a slot (uses the filled cells' bounding
@@ -861,47 +951,9 @@ export class TetrisEngine {
     // the source color space. Used by both the main board (BLOCK_SIZE) and
     // the NEXT/HOLD previews (smaller size).
     drawBeveledCube(ctx, px, py, size, baseColor) {
-        const bevel = Math.max(2, Math.floor(size / 10));
-
-        // Main fill
-        ctx.fillStyle = baseColor;
-        ctx.fillRect(px, py, size, size);
-
-        // Glossy curved highlight: a vertical white-to-transparent gradient
-        // centered on the upper third gives the cube a soft sheen instead
-        // of a flat top-left rectangle. Cheap (1 gradient per block) and
-        // adds a lot of perceived depth.
-        const gloss = ctx.createLinearGradient(px, py, px, py + size);
-        gloss.addColorStop(0,    'rgba(255, 255, 255, 0.38)');
-        gloss.addColorStop(0.45, 'rgba(255, 255, 255, 0.05)');
-        gloss.addColorStop(0.55, 'rgba(0, 0, 0, 0)');
-        gloss.addColorStop(1,    'rgba(0, 0, 0, 0.30)');
-        ctx.fillStyle = gloss;
-        ctx.fillRect(px, py, size, size);
-
-        // Crisp top + left edge highlight to keep the bevel "lip" reading
-        // even with the gloss in place.
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
-        ctx.fillRect(px, py, size, 1);
-        ctx.fillRect(px, py, 1, size);
-
-        // Bottom + right shadow edge.
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
-        ctx.fillRect(px, py + size - 1, size, 1);
-        ctx.fillRect(px + size - 1, py, 1, size);
-
-        // Inner bevel band (the chunky rim) - top/left lighter, bot/right darker
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
-        ctx.fillRect(px + 1, py + 1, size - 2, bevel - 1);
-        ctx.fillRect(px + 1, py + 1, bevel - 1, size - 2);
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
-        ctx.fillRect(px + 1, py + size - bevel, size - 2, bevel - 1);
-        ctx.fillRect(px + size - bevel, py + 1, bevel - 1, size - 2);
-
-        // Crisp 1px keyline so adjacent blocks read as separate cubes
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(px + 0.5, py + 0.5, size - 1, size - 1);
+        const sprite = getCubeSprite(size, baseColor);
+        if (sprite) ctx.drawImage(sprite, px, py);
+        else paintBeveledCube(ctx, px, py, size, baseColor);
     }
 
     drawBlock(ctx, x, y, type) {
@@ -1194,18 +1246,7 @@ export class TetrisEngine {
             });
         });
 
-        // Find most touched hex color
-        let maxCount = 0;
-        let targetHexColor = null;
-
-        for (const [hexColor, count] of Object.entries(touchedColors)) {
-            if (count > maxCount) {
-                maxCount = count;
-                targetHexColor = hexColor;
-            }
-        }
-
-        return targetHexColor;
+        return pickBusterColor(touchedColors);
     }
 
     // Highlight all blocks of the target hex color with a pulsing indicator (no shadowBlur for performance)
@@ -1243,6 +1284,7 @@ export class TetrisEngine {
     // --- VFX System ---
 
     spawnParticles(x, y, amount, color, type = 'square') {
+        if (this.headless) return;
         for (let i = 0; i < amount; i++) {
             this.particles.push({
                 x: x + (Math.random() - 0.5) * (type === 'row' ? COLS * BLOCK_SIZE : BLOCK_SIZE),
@@ -1260,6 +1302,7 @@ export class TetrisEngine {
     }
 
     spawnText(text, x, y, color = '#fff') {
+        if (this.headless) return;
         // Research-based timing: 2.5-3s for fast-paced games
         const isTetris = text.includes('TETRIS');
         this.particles.push({
@@ -1276,29 +1319,38 @@ export class TetrisEngine {
         });
     }
 
+    // Particle speeds and decay rates are tuned per 60 Hz frame; scale by the
+    // real frame time so 120/144 Hz screens don't run effects twice as fast.
     updateEffects() {
+        const now = performance.now();
+        const dt = this._lastFxTime ? Math.min((now - this._lastFxTime) / (1000 / 60), 3) : 1;
+        this._lastFxTime = now;
+        if (this.particles.length === 0) return;
         for (let i = this.particles.length - 1; i >= 0; i--) {
             const p = this.particles[i];
-            p.life -= p.decay;
+            p.life -= p.decay * dt;
 
             if (p.life <= 0) {
                 this.particles.splice(i, 1);
                 continue;
             }
 
-            p.x += p.vx;
-            p.y += p.vy;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
 
             if (p.type === 'particle') {
-                p.vy += p.gravity;
+                p.vy += p.gravity * dt;
             }
         }
     }
 
     drawEffects() {
+        if (this.particles.length === 0) return;
         this.ctx.save();
         this.particles.forEach(p => {
-            this.ctx.globalAlpha = p.life;
+            // Some effects start with life > 1 to linger longer; the canvas
+            // ignores alpha outside [0, 1] (keeping the previous value).
+            this.ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
             this.ctx.fillStyle = p.color;
 
             if (p.type === 'text') {

@@ -53,41 +53,96 @@ window.arcade = arcade; // Expose globally for debugging
 
 let rafId = 0; // the single live render loop
 
+// Elements the loop touches every frame, looked up once.
+const loopDom = {
+    _cache: {},
+    get(key, find) {
+        const hit = this._cache[key];
+        if (hit && hit.isConnected) return hit;
+        return (this._cache[key] = find());
+    },
+};
+// Last values written to the DOM, so frames that change nothing write nothing.
+let lastTimerText = '';
+let lastTimerColor = '';
+let lastProgText = '';
+// How long the loop keeps drawing after a match ends (KO crumble, particles).
+const LOOP_TAIL_MS = 4000;
+let loopInactiveSince = 0;
+
+function setTimerText(el, text, color) {
+    if (text !== lastTimerText) { el.textContent = text; lastTimerText = text; }
+    if (color !== lastTimerColor) { el.style.color = color; lastTimerColor = color; }
+}
+
 function gameLoop() {
-    if (!startTime || isPaused) {
+    // Paused: applyLocalPause stops the loop and restarts it on resume.
+    if (isPaused) { rafId = 0; return; }
+    if (!startTime) {
         rafId = requestAnimationFrame(gameLoop);
         return;
     }
 
-    const now = Date.now();
-    const elapsed = now - startTime;
-
-    const timerEl = document.getElementById('timer');
-    if (isSolo()) {
-        const prog = document.getElementById('solo-progress');
-        if (prog && p1Battle) {
-            const lines = p1Battle.linesClearedTotal;
-            const goal = SOLO_MODES.sprint.goalLines;
-            prog.textContent = soloMode === 'sprint' ? `LINES ${Math.min(lines, goal)}/${goal}` : `LINES ${lines}`;
-        }
-    }
-    if (isUntimed()) {
-        // Sprint / Endless: the clock counts UP and never ends the match.
-        timerEl.innerText = fmtClock(elapsed, soloMode === 'sprint');
-        timerEl.style.color = '#0DC2FF';
+    // After the match ends, keep drawing briefly for the KO effects, then stop.
+    if (!matchActive) {
+        const t = performance.now();
+        if (!loopInactiveSince) loopInactiveSince = t;
+        else if (t - loopInactiveSince > LOOP_TAIL_MS) { rafId = 0; return; }
     } else {
-        // Timer UI (counts DOWN from the user-configured match duration)
-        const remaining = Math.max(0, settings.matchDurationMs - elapsed);
-        timerEl.innerText = fmtClock(remaining);
-        // Last 10s: red urgency tint
-        timerEl.style.color = (remaining <= 10000) ? '#ff3333' : '#e74c3c';
-
-        // Time up - end the match if it hasn't already ended.
-        if (remaining <= 0 && matchActive) {
-            endMatchOnTime();
-            return;
-        }
+        loopInactiveSince = 0;
     }
+
+    if (matchActive) {
+        const elapsed = Date.now() - startTime;
+
+        const timerEl = loopDom.get('timer', () => document.getElementById('timer'));
+        if (isSolo()) {
+            const prog = loopDom.get('prog', () => document.getElementById('solo-progress'));
+            if (prog && p1Battle) {
+                const lines = p1Battle.linesClearedTotal;
+                const goal = SOLO_MODES.sprint.goalLines;
+                const text = soloMode === 'sprint' ? `LINES ${Math.min(lines, goal)}/${goal}` : `LINES ${lines}`;
+                if (text !== lastProgText) { prog.textContent = text; lastProgText = text; }
+            }
+        }
+        if (isUntimed()) {
+            // Sprint / Endless: the clock counts UP and never ends the match.
+            setTimerText(timerEl, fmtClock(elapsed, soloMode === 'sprint'), '#0DC2FF');
+        } else {
+            // Timer UI (counts DOWN from the user-configured match duration)
+            const remaining = Math.max(0, settings.matchDurationMs - elapsed);
+            // Last 10s: red urgency tint
+            setTimerText(timerEl, fmtClock(remaining), remaining <= 10000 ? '#ff3333' : '#e74c3c');
+
+            // Time up - end the match.
+            if (remaining <= 0) {
+                endMatchOnTime();
+                return;
+            }
+        }
+        updatePacing(elapsed);
+    }
+
+    try {
+        if (p1) p1.render();
+        // Solo hides the opponent board, so don't draw it.
+        if (p2 && p2.render && !isSolo()) p2.render();
+
+        // Panic Mode Music - Check if either player is in danger
+        const p1Container = loopDom.get('p1c', () => document.querySelector('.p1-split .main-board-container'));
+        const p2Container = loopDom.get('p2c', () => document.querySelector('.p2-split .main-board-container'));
+        const p1InDanger = p1Container && p1Container.classList.contains('danger-mode');
+        const p2InDanger = p2Container && p2Container.classList.contains('danger-mode');
+        arcade.setPanicMode(matchActive && (p1InDanger || p2InDanger));
+    } catch (e) {
+        console.error("Game Loop Render Error:", e);
+    }
+
+    rafId = requestAnimationFrame(gameLoop);
+}
+
+// Gravity speed, music tempo and score display for the current match time.
+function updatePacing(elapsed) {
 
     // Speed curve scales with settings.speedCurvePct (100 = original pacing).
     //   pct=0   -> never level up (gravity stays at start speed)
@@ -115,22 +170,6 @@ function gameLoop() {
     if (myScoreId) animateNumber(myScoreId, score);
 
     currentSpeed = targetSpeed;
-
-    try {
-        if (p1) p1.render();
-        if (p2 && p2.render) p2.render();
-
-        // Panic Mode Music - Check if either player is in danger
-        const p1Container = document.querySelector('.p1-split .main-board-container');
-        const p2Container = document.querySelector('.p2-split .main-board-container');
-        const p1InDanger = p1Container && p1Container.classList.contains('danger-mode');
-        const p2InDanger = p2Container && p2Container.classList.contains('danger-mode');
-        arcade.setPanicMode(p1InDanger || p2InDanger);
-    } catch (e) {
-        console.error("Game Loop Render Error:", e);
-    }
-
-    rafId = requestAnimationFrame(gameLoop);
 }
 window.arcade = arcade; // Expose for debugging
 // Read-only debugging/automation hook (console & test harnesses).
@@ -156,21 +195,21 @@ window.addEventListener('load', () => {
         // at module load (already created the suspended AudioContext); on
         // the first click we resume it. If the user had music ON last time,
         // we also kick playback now so the UI promise ("MUSIC: ON") is true.
-        let audioInitialized = false;
         document.addEventListener('click', () => {
-            if (audioInitialized) return;
-            audioInitialized = true;
             arcade.resumeAudio();
             if (arcade.musicOn) {
                 arcade.startMusic();
             }
-            // Trigger welcome announcer!
+            // Trigger welcome announcer - unless that first click already
+            // started a match (e.g. picking a CPU level), so it doesn't talk
+            // over the countdown.
             setTimeout(() => {
+                if (document.body.classList.contains('in-game')) return;
                 if (arcade && typeof arcade.announceWelcome === 'function') {
                     arcade.announceWelcome();
                 }
             }, 300);
-        });
+        }, { once: true });
 
         // Apply the persisted musicOn preference so the engine matches
         // the user's last choice across reloads.
@@ -245,6 +284,9 @@ const p1Canvas = document.getElementById('p1-canvas');
 const p2Canvas = document.getElementById('p2-canvas');
 let isPaused = false;
 let pauseStartTime = 0;
+let canUnpause = true;   // false while the opponent's pause holds us
+let pauseUnlockTimer = 0;
+const PAUSE_UNLOCK_MS = 5 * 60 * 1000; // anyone may unpause after 5 minutes
 
 let gameInitialized = false;
 let resultRecorded = false; // Prevent duplicate win/loss recording
@@ -333,10 +375,31 @@ function createSoloMock() {
     };
 }
 
+// Last line-clear counter seen from the opponent (see buildActivePiecePayload).
+// null until the first update of a session, which only sets the baseline.
+let oppClearSeq = null;
+// Our own counter, sent with every state update.
+let myClearSeq = 0;
+let myLastClearLines = 0;
+
+function showOpponentClear(lines) {
+    if (!window.arcade) return;
+    const oppPrefix = myButtonPrefix === 'p1' ? 'p2' : 'p1';
+    const centerX = oppPrefix === 'p1' ? window.innerWidth * 0.35 : window.innerWidth * 0.65;
+    const centerY = window.innerHeight * 0.5;
+    window.arcade.createExplosion(centerX, centerY, '#FF0D72', lines * 10);
+    if (lines >= 4) {
+        window.arcade.createFloatingText('TETRIS!', centerX, centerY - 50, '#FFD700');
+    } else if (lines >= 2) {
+        window.arcade.createFloatingText(`+${lines}`, centerX, centerY - 50, '#0DC2FF');
+    }
+}
+
 async function initGame(userId, seed = null) {
     if (gameInitialized) return;
     gameInitialized = true;
     currentMatchSeed = seed;
+    oppClearSeq = null; // new opponent session
 
     // For solo mode, create a mock handler if one wasn't already attached.
     if (userId === "Solo" && !fb) {
@@ -472,23 +535,8 @@ async function initGame(userId, seed = null) {
 
 
         fb.listenToMatch((data) => {
-            if (data[`${opponentId}_grid`]) {
-                const gridData = data[`${opponentId}_grid`];
-                const parsedGrid = typeof gridData === 'string' ? JSON.parse(gridData) : gridData;
-
-                // Validate Grid Structure (Must be array of arrays)
-                if (Array.isArray(parsedGrid) && parsedGrid.length > 0 && Array.isArray(parsedGrid[0])) {
-                    p2.grid = parsedGrid;
-                }
-                // Empty grid is normal during game start/end - no warning needed
-            }
-            // Check for Ghost Piece
-            if (data[`${opponentId}_ko`] !== undefined) {
-                const targetId = userId === "Lifedelinquent" ? 'p2-ko' : 'p1-ko';
-                document.getElementById(targetId).innerText = data[`${opponentId}_ko`];
-            }
-
-            // NEW: Parse the opponent's full state object
+            // The opponent's full state object (an older build may send it,
+            // and its grid, as JSON strings).
             if (data[opponentId]) {
                 try {
                     const oppState = typeof data[opponentId] === 'string' ? JSON.parse(data[opponentId]) : data[opponentId];
@@ -497,27 +545,8 @@ async function initGame(userId, seed = null) {
                     if (oppState.grid) {
                         const parsedGrid = typeof oppState.grid === 'string' ? JSON.parse(oppState.grid) : oppState.grid;
                         if (Array.isArray(parsedGrid) && parsedGrid.length > 0 && Array.isArray(parsedGrid[0])) {
-                            // Detect line clears by comparing filled rows
-                            const oldFilledRows = p2.grid ? p2.grid.filter(row => row.some(cell => cell !== 0)).length : 0;
-                            const newFilledRows = parsedGrid.filter(row => row.some(cell => cell !== 0)).length;
-                            const linesCleared = oldFilledRows - newFilledRows;
-
-                            // Trigger effects if lines were cleared (opponent scored)
-                            if (linesCleared > 0 && window.arcade) {
-                                const isP1Side = userId !== 'Lifedelinquent'; // Opponent is on P1 side if I'm Chrono
-                                const centerX = isP1Side ? window.innerWidth * 0.35 : window.innerWidth * 0.65;
-                                const centerY = window.innerHeight * 0.5;
-                                window.arcade.createExplosion(centerX, centerY, '#FF0D72', linesCleared * 10);
-
-                                // Floating text for big clears
-                                if (linesCleared >= 4) {
-                                    window.arcade.createFloatingText('TETRIS!', centerX, centerY - 50, '#FFD700');
-                                } else if (linesCleared >= 2) {
-                                    window.arcade.createFloatingText(`+${linesCleared}`, centerX, centerY - 50, '#0DC2FF');
-                                }
-                            }
-
                             p2.grid = parsedGrid;
+                            p2.updateDangerMode(); // their stack is near the top too
                         }
                     }
 
@@ -556,6 +585,14 @@ async function initGame(userId, seed = null) {
                                 handleGameOver(false, "WIN", KO_REVEAL_MS);
                             }
                         } else if (p.type) {
+                            // The opponent reports each line clear with a counter, so
+                            // a Color Buster drop or garbage arriving in the same
+                            // update can't be mistaken for (or hide) a clear.
+                            if (typeof p.clearSeq === 'number' && p.clearSeq !== oppClearSeq) {
+                                const isNew = oppClearSeq !== null && p.clearSeq > oppClearSeq;
+                                oppClearSeq = p.clearSeq;
+                                if (isNew && p.clearLines > 0) showOpponentClear(p.clearLines);
+                            }
                             p2.currentPiece = p.type;
                             p2.busterShape = p.busterShape || null;
                             p2.pos = p.pos || { x: 0, y: 0 };
@@ -623,10 +660,24 @@ async function initGame(userId, seed = null) {
     }
 }
 
+let countdownInterval = 0;
+
 function startCountdown(targetStartTime, seed = null) {
-    // Force Interrupt: Stop any running game loop logic
+    // Force Interrupt: Stop any running game loop logic, including a
+    // countdown still running from an earlier start.
     matchActive = false;
     startTime = null;
+    clearInterval(countdownInterval);
+    clearTimeout(tickTimeout);
+    tickTimeout = null;
+    lastTickTime = 0; // otherwise the first tick sees the gap since last match
+    arcade.invalidateBoardRects(); // the game screen may have just appeared
+    if (isPaused) {
+        isPaused = false;
+        pauseStartTime = 0;
+        clearTimeout(pauseUnlockTimer);
+        document.getElementById('pause-overlay')?.classList.add('hidden');
+    }
     resultRecorded = false; // Reset for new match
     matchEndTime = 0;
 
@@ -644,10 +695,12 @@ function startCountdown(targetStartTime, seed = null) {
         p1Battle.koCount = carriedKoCount; // Persist session KOs across rematches
         p1Battle.onShieldUsed = () => updatePowerUpUI(); // Update UI when shield is consumed
         p1Battle.setupBombDetonation(); // Re-register bomb detonation callback
+        p1.renderHold(); // clear the last match's held piece from the preview
     }
     if (p2 && p2.canvas) {
         p2 = new TetrisEngine(p2.canvas, p2.nextCanvas, p2.holdCanvas);
         p2.showGhost = false;
+        p2.renderHold();
     }
 
     score = 0; // RESET SCORE!
@@ -700,6 +753,9 @@ function startCountdown(targetStartTime, seed = null) {
 
     // Hide Game Over Screen explicitly (Fixes stuck overlay on rematch)
     document.getElementById('game-over-screen').classList.add('hidden');
+    const restartBtn = document.getElementById('restart-btn');
+    restartBtn.innerText = "Play Again";
+    restartBtn.disabled = false;
 
     // VS CPU: the bot plays the same seed and starts on the same "GO!".
     if (fb && fb.isCpu) {
@@ -711,7 +767,7 @@ function startCountdown(targetStartTime, seed = null) {
     overlay.classList.remove('hidden');
 
     let lastDiff = null;
-    const interval = setInterval(() => {
+    const interval = countdownInterval = setInterval(() => {
         const now = Date.now();
         const diff = Math.ceil((targetStartTime - now) / 1000);
 
@@ -775,13 +831,16 @@ function handleLock(result, isTSpin = false) {
         }
     }
 
-    // Scoring: Standard Tetris (100, 300, 500, 800)
+    // Scoring: Standard Tetris (100, 300, 500, 800). Color Buster gravity
+    // can complete 5+ rows at once; each row past four adds 200.
     if (result.linesCleared === 1) score += 100;
     else if (result.linesCleared === 2) score += 300;
     else if (result.linesCleared === 3) score += 500;
-    else if (result.linesCleared === 4) score += 800;
+    else if (result.linesCleared >= 4) score += 800 + (result.linesCleared - 4) * 200;
 
     if (result.linesCleared > 0) {
+        myClearSeq++;
+        myLastClearLines = result.linesCleared;
         arcade.playLineClear(result.linesCleared);
         // Track lines for powerup unlock
         if (p1Battle.onLineClear(result.linesCleared)) {
@@ -789,7 +848,7 @@ function handleLock(result, isTSpin = false) {
         }
 
         // Visual punctuation scaled to clear size
-        if (result.linesCleared === 4) {
+        if (result.linesCleared >= 4) {
             // TETRIS - heavy shake + yellow flash
             shakeSide(myButtonPrefix, 'heavy');
             flashScreen('tetris');
@@ -923,7 +982,9 @@ function buildActivePiecePayload() {
         combo: p1Battle ? p1Battle.combo : 0,
         backToBack: p1Battle ? p1Battle.backToBack : false,
         linesBank: p1Battle ? p1Battle.totalLinesCleared : 0,
-        busterShape: p1.busterShape || null
+        busterShape: p1.busterShape || null,
+        clearSeq: myClearSeq,
+        clearLines: myLastClearLines,
     };
 }
 
@@ -1042,6 +1103,7 @@ function handleGameOver(toppedOut, overrideResult, revealDelayMs = 0) {
 // for the tie-break: more attack = winner. Each side computes locally - both
 // have the same data via P2P broadcasts.
 function endMatchOnTime() {
+    if (matchActive) matchEndTime = Date.now();
     matchActive = false;
     clearTimeout(tickTimeout);
     if (fb && fb.isCpu) fb.stop();
@@ -1089,6 +1151,7 @@ function endMatchOnTime() {
 let sprintResult = null;
 function finishSprint() {
     const timeMs = Date.now() - startTime;
+    matchEndTime = Date.now();
     matchActive = false;
     resultRecorded = true;
     clearTimeout(tickTimeout);
@@ -1118,37 +1181,27 @@ document.getElementById('restart-btn').onclick = () => {
     document.getElementById('restart-btn').disabled = true;
     fb.setRematch(true);
 
-    // Start listening for BOTH to be ready
-    // Start listening for BOTH to be ready
+    // Wait for BOTH to be ready. listenToRematch fires right away if the
+    // opponent clicked first, so the callback can run before it returns:
+    // `stopListening` is declared up front for that case.
     const opponentId = fb.userId === "Lifedelinquent" ? "ChronoKoala" : "Lifedelinquent";
     let hasTriggeredRematch = false; // LOCK
+    let stopListening = null;
 
-    const cleanup = fb.listenToRematch(opponentId, async (bothReady) => {
-        if (bothReady && !hasTriggeredRematch) {
-            hasTriggeredRematch = true; // Lock immediately
+    stopListening = fb.listenToRematch(opponentId, (bothReady) => {
+        if (!bothReady || hasTriggeredRematch) return;
+        hasTriggeredRematch = true; // Lock immediately
+        // P2PHandler clears the rematch flags itself once both are ready.
 
-            // Reset Rematch Flags
-            localStorage.removeItem(`rematch_${fb.userId}`);
-            localStorage.removeItem(`rematch_${opponentId}`);
+        document.getElementById('game-over-screen').classList.add('hidden');
 
-            // Hide Overlay
-            document.getElementById('game-over-screen').classList.add('hidden');
-            document.getElementById('restart-btn').innerText = "Play Again";
-            document.getElementById('restart-btn').disabled = false;
+        // Host authority: only the host starts the match; the guest's
+        // countdown begins when the matchStart packet arrives.
+        if (fb.userId === "Lifedelinquent") fb.triggerMatchStart();
 
-            // Trigger New Match (Host Only Authority again?)
-            // Actually, triggerMatchStart already has race-handling in backend (maybe), but let's be safe.
-            // Let's use Host Authority again.
-
-            if (fb.userId === "Lifedelinquent") {
-                const selfStart = await fb.triggerMatchStart();
-                // Note: we don't startCountdown here, we let the global listener handle it!
-                // Removing direct startCountdown calls prevents the local/remote double-start.
-            }
-
-            // Cleanup listener
-            cleanup();
-        }
+        // Deferred so it also works when we were called from inside
+        // listenToRematch, before it returned.
+        queueMicrotask(() => { if (stopListening) stopListening(); });
     });
 };
 
@@ -1320,6 +1373,10 @@ document.querySelectorAll('.power-icon').forEach(btn => {
     });
 });
 
+// Power-ups only work during live play: not while paused, during the
+// countdown, or after the match ends. (Keyboard shortcuts check the same.)
+const canUsePowerUp = () => !!p1Battle && matchActive && !isPaused && !(p1 && p1.gameOver);
+
 // Powerup Button Handlers - Set up for both P1 and P2
 function setupPowerUpButton(prefix) {
     const shieldBtn = document.getElementById(`${prefix}-shield-btn`);
@@ -1329,7 +1386,7 @@ function setupPowerUpButton(prefix) {
 
     if (shieldBtn) {
         shieldBtn.onclick = () => {
-            if (!p1Battle) return;
+            if (!canUsePowerUp()) return;
             if (p1Battle.usePowerUp('shield')) {
                 shieldBtn.classList.add('active');
                 updatePowerUpUI();
@@ -1341,7 +1398,7 @@ function setupPowerUpButton(prefix) {
 
     if (rushBtn) {
         rushBtn.onclick = () => {
-            if (!p1Battle) return;
+            if (!canUsePowerUp()) return;
             if (p1Battle.usePowerUp('rush')) {
                 updatePowerUpUI();
                 (arcade.playLightning || arcade.playClickSound).call(arcade);
@@ -1352,7 +1409,7 @@ function setupPowerUpButton(prefix) {
 
     if (twinBtn) {
         twinBtn.onclick = () => {
-            if (!p1Battle) return;
+            if (!canUsePowerUp()) return;
             const result = p1Battle.usePowerUp('twin');
             if (result === 'sendBomb') {
                 if (fb.userId === "Solo") {
@@ -1380,7 +1437,7 @@ function setupPowerUpButton(prefix) {
 
     if (busterBtn) {
         busterBtn.onclick = () => {
-            if (!p1Battle) return;
+            if (!canUsePowerUp()) return;
             if (p1Battle.usePowerUp('colorBuster')) {
                 updatePowerUpUI();
                 (arcade.playBuster || arcade.playClickSound).call(arcade);
@@ -1495,7 +1552,11 @@ document.getElementById('join-room-btn').onclick = () => {
     document.getElementById('room-code-input').focus();
 };
 
+let joinInFlight = false;
+
 document.getElementById('confirm-join-btn').onclick = () => {
+    // A second click while connecting would orphan the first handler.
+    if (joinInFlight) return;
     arcade.playClickSound();
 
     const roomCode = document.getElementById('room-code-input').value.trim().toUpperCase();
@@ -1508,11 +1569,13 @@ document.getElementById('confirm-join-btn').onclick = () => {
     document.getElementById('join-error').style.color = '#FFD700';
 
     // Create P2P handler and join room
+    if (fb) fb.destroy();
+    joinInFlight = true;
     fb = new P2PHandler();
     fb.joinRoom(roomCode,
         // onConnect
         () => {
-            watchConnection();
+            joinInFlight = false;
             document.getElementById('join-error').innerText = '✓ Connected!';
             document.getElementById('join-error').style.color = '#0DFF72';
 
@@ -1528,6 +1591,7 @@ document.getElementById('confirm-join-btn').onclick = () => {
         },
         // onError
         (err) => {
+            joinInFlight = false;
             console.error("Join room error:", err);
             document.getElementById('join-error').innerText = '❌ ' + err.message;
             document.getElementById('join-error').style.color = '#ff3333';
@@ -1539,6 +1603,7 @@ document.getElementById('confirm-join-btn').onclick = () => {
 
 document.getElementById('cancel-join-btn').onclick = () => {
     arcade.playClickSound();
+    joinInFlight = false;
     if (fb) fb.destroy();
     fb = null;
 
@@ -1905,8 +1970,8 @@ function updateAvatar() {
 function togglePause() {
     if (!matchActive && !isPaused) return;
 
-    // Check if we can unpause (only initiator can unpause within 5 min)
-    if (isPaused && !canUnpause) {
+    // Only the player who paused can unpause, until 5 minutes have passed.
+    if (isPaused && !canUnpause && Date.now() - pauseStartTime < PAUSE_UNLOCK_MS) {
         return;
     }
 
@@ -1940,6 +2005,15 @@ function applyLocalPause(shouldPause, canUnpauseLocal = true) {
         const pauseTitle = document.getElementById('pause-title');
         if (pauseTitle) {
             pauseTitle.textContent = canUnpause ? "PAUSED" : "PAUSED - Waiting for opponent...";
+        }
+        // The opponent's pause stops holding us after 5 minutes.
+        clearTimeout(pauseUnlockTimer);
+        if (!canUnpause) {
+            pauseUnlockTimer = setTimeout(() => {
+                if (!isPaused) return;
+                canUnpause = true;
+                if (pauseTitle) pauseTitle.textContent = "PAUSED - Press P to resume";
+            }, PAUSE_UNLOCK_MS);
         }
 
         // Stop audio context (synthesized) and MP3 music
@@ -1977,15 +2051,22 @@ function applyLocalPause(shouldPause, canUnpauseLocal = true) {
             startTime += pauseDuration;
             lastTickTime = Date.now(); // Reset physics delta
             pauseStartTime = 0;
+            // Bombs and the garbage timer shouldn't count paused time, and a
+            // piece resting on the stack keeps the lock delay it had left.
+            if (p1Battle) p1Battle.resyncTimers();
+            if (p1 && p1.groundedAtMs !== null && p1.groundedAtMs !== undefined) {
+                p1.groundedAtMs += pauseDuration;
+            }
         }
 
-        // Restart physics loop
+        clearTimeout(pauseUnlockTimer);
+
+        // Restart physics + render loops
         tick();
+        if (!rafId) rafId = requestAnimationFrame(gameLoop);
     }
 }
 
-// Global for canUnpause tracking
-let canUnpause = true;
 
 // Solo: tabbing away pauses automatically so you don't come back to a
 // topped-out board. (Multiplayer pauses both players, so it stays manual.)
@@ -2204,15 +2285,9 @@ onSettingChange((key, value) => {
     } else if (key === 'scanlines') {
         document.body.classList.toggle('no-crt', !value);
     } else if (key === 'ghostPiece') {
-        if (p1) p1.showGhost = value;
-        if (p2) p2.showGhost = value;
+        if (p1) p1.showGhost = value; // never the opponent's: see initGame
     } else if (['shieldCost', 'lightningCost', 'bombCost', 'colorBusterCost'].includes(key)) {
-        if (p1Battle) {
-            if (key === 'shieldCost') p1Battle.SHIELD_COST = value;
-            else if (key === 'lightningCost') p1Battle.LIGHTNING_COST = value;
-            else if (key === 'bombCost') p1Battle.BOMB_COST = value;
-            else if (key === 'colorBusterCost') p1Battle.COLOR_BUSTER_COST = value;
-        }
+        // BattleManager reads costs from settings directly; just refresh the HUD.
         updatePowerUpCostsUI();
         updatePowerUpUI();
     }

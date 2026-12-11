@@ -46,3 +46,12 @@ test('bot survives 300 pieces and clears plenty of lines', () => {
     // 300 pieces = 1200 cells = at most 100 lines on a 12-wide board.
     assert.ok(lines >= 85, `only cleared ${lines} lines`);
 });
+
+test('placement search leaves the input grid untouched', () => {
+    const g = empty();
+    for (let y = ROWS - 3; y < ROWS; y++) { g[y] = Array(COLS).fill('G'); g[y][4] = 0; }
+    const before = JSON.stringify(g);
+    findPlacements(g, 'T');
+    findPlacements(g, 'I');
+    assert.equal(JSON.stringify(g), before);
+});

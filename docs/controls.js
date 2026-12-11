@@ -92,8 +92,10 @@ export function createControls(deps) {
     function actionRotate(dir) {
         if (!canAct()) return false;
         const p1 = getEngine();
-        if (dir === 2) p1.rotate180();
-        else p1.rotate(dir);
+        const rotated = dir === 2 ? p1.rotate180() : p1.rotate(dir);
+        // A blocked rotation (O piece, wedged piece) changes nothing: no
+        // sound, no lock-delay refresh, nothing to send.
+        if (!rotated) return false;
         arcade.playRotate();
         p1.tryLockDelayReset(performance.now(), MAX_LOCK_RESETS);
         broadcast();
@@ -115,15 +117,14 @@ export function createControls(deps) {
             // instead of waiting up to a gravity tick to notice.
             p1.groundedAtMs = performance.now();
         }
-        return true;
+        return result.dropped; // false once the piece is resting
     }
 
     function actionHardDrop() {
         if (!canAct()) return false;
         const p1 = getEngine();
-        const tSpinCheck = p1.isTSpin();
         const result = p1.hardDrop();
-        onLock(result, tSpinCheck);
+        onLock(result, result.tSpinKind);
         if (p1.gameOver) onGameOver(true);
         return true;
     }
@@ -131,7 +132,7 @@ export function createControls(deps) {
     function actionHold() {
         if (!canAct()) return false;
         const p1 = getEngine();
-        p1.hold();
+        if (!p1.hold()) return false; // hold already used, or piece can't be held
         if (arcade.playHold) arcade.playHold();
         broadcast();
         return true;
@@ -197,16 +198,23 @@ export function createControls(deps) {
 
     // --- Gamepad polling ---
 
+    // Two button-state arrays per pad, swapped each poll (no per-frame
+    // allocation). Polling starts only once the browser reports a pad.
     let padPrev = [];
+    let padCur = [];
+    let gamepadSeen = false;
+    window.addEventListener('gamepadconnected', () => { gamepadSeen = true; });
 
     function pollGamepads() {
-        if (!navigator.getGamepads) return;
+        if (!gamepadSeen || !navigator.getGamepads) return;
         const pads = navigator.getGamepads();
         for (let i = 0; i < pads.length; i++) {
             const pad = pads[i];
             if (!pad || !pad.connected) continue;
-            const prev = padPrev[i] || [];
-            const now = pad.buttons.map(b => b.pressed);
+            const prev = padPrev[i] || (padPrev[i] = []);
+            const now = padCur[i] || (padCur[i] = []);
+            now.length = pad.buttons.length;
+            for (let b = 0; b < pad.buttons.length; b++) now[b] = pad.buttons[b].pressed;
             const x = pad.axes[0] || 0;
             const y = pad.axes[1] || 0;
             // Fold the left stick into the d-pad slots.
@@ -239,28 +247,37 @@ export function createControls(deps) {
             if (pressed(PAD.UP)) fire('hardDrop');
             if (pressed(PAD.LB) || pressed(PAD.RB)) fire('hold');
 
-            padPrev[i] = now;
+            padPrev[i] = now; // swap buffers: this poll becomes "previous"
+            padCur[i] = prev;
         }
     }
 
     // --- Auto-repeat tick (RAF, gated by match state) ---
 
+    // Fire a held action on its repeat schedule. Steps are counted from the
+    // schedule rather than once per frame, so a short interval keeps its
+    // real speed on a 60 Hz screen, and an interval of 0 moves all the way
+    // (to the wall, or to the floor) at once. `step` returns false when it
+    // can't go further; then any backlog is dropped.
+    const MAX_STEPS_PER_FRAME = 24; // more than the board is wide or tall
+    function repeat(h, intervalMs, step, now) {
+        if (!h.down || now < h.nextFireAt) return;
+        for (let i = 0; i < MAX_STEPS_PER_FRAME; i++) {
+            if (!step()) { h.nextFireAt = now + intervalMs; return; }
+            if (intervalMs <= 0) continue;
+            h.nextFireAt += intervalMs;
+            if (now < h.nextFireAt) return;
+        }
+        h.nextFireAt = now + intervalMs; // long stall: don't carry a backlog
+    }
+
     function inputTick() {
         pollGamepads();
         if (canAct()) {
             const now = performance.now();
-            if (held.left.down && now >= held.left.nextFireAt) {
-                actionMoveHorizontal(-1);
-                held.left.nextFireAt = now + settings.arrMs;
-            }
-            if (held.right.down && now >= held.right.nextFireAt) {
-                actionMoveHorizontal(1);
-                held.right.nextFireAt = now + settings.arrMs;
-            }
-            if (held.soft.down && now >= held.soft.nextFireAt) {
-                actionSoftDrop();
-                held.soft.nextFireAt = now + settings.softDropMs;
-            }
+            repeat(held.left, settings.arrMs, () => actionMoveHorizontal(-1), now);
+            repeat(held.right, settings.arrMs, () => actionMoveHorizontal(1), now);
+            repeat(held.soft, settings.softDropMs, actionSoftDrop, now);
         }
         requestAnimationFrame(inputTick);
     }
@@ -351,6 +368,9 @@ export function createControls(deps) {
             el.addEventListener('pointermove', (e) => {
                 if (!g || e.pointerId !== g.id || !canAct()) return;
                 const step = cellPx(g.el);
+                // A hidden or mid-layout canvas measures 0 wide; with a 0
+                // step the loops below would never end and freeze the tab.
+                if (!(step > 0)) return;
                 while (e.clientX - g.lastX >= step) { actionMoveHorizontal(1);  g.lastX += step; g.moved = true; }
                 while (g.lastX - e.clientX >= step) { actionMoveHorizontal(-1); g.lastX -= step; g.moved = true; }
                 while (e.clientY - g.lastY >= step * 1.2) { actionSoftDrop(); g.lastY += step * 1.2; g.moved = true; }
@@ -361,6 +381,7 @@ export function createControls(deps) {
                 const dx = e.clientX - g.x0;
                 const dy = e.clientY - g.y0;
                 const step = cellPx(g.el);
+                if (!(step > 0)) { g = null; return; }
                 if (dy > step * 2.5 && dy / Math.max(dt, 1) > 0.9 && Math.abs(dx) < dy) {
                     actionHardDrop();
                 } else if (!g.moved && dt < 300 && Math.hypot(dx, dy) < step * 0.8) {

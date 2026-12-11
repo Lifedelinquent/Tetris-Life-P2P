@@ -11,6 +11,7 @@ import {
 export class P2PHandler {
     static STATS_KEY = STORAGE_STATS_KEY;
     static SILENCE_TIMEOUT_MS = 12000;
+    static MAX_ROOM_ATTEMPTS = 5;
 
     constructor(roomCode = null, isHost = false) {
         this.roomCode = roomCode;
@@ -24,10 +25,11 @@ export class P2PHandler {
         this.connected = false;
         this.opponentStats = null; // Opponent's win/loss record received via P2P
 
-        // Deduplication timestamps
-        this.lastProcessedAttackTime = Date.now();
-        this.lastProcessedBombTime = Date.now();
-        this.lastStartTime = 0;
+        // Deduplication: the sender stamps one-shot events (attack, bomb,
+        // matchStart) with its own increasing sequence number. Wall-clock
+        // timestamps can't be compared across two machines whose clocks differ.
+        this._sendSeq = 0;
+        this._lastRecvSeq = {};
 
         // Link health: heartbeat round-trip + last time we heard anything.
         this.latencyMs = null;
@@ -83,7 +85,7 @@ export class P2PHandler {
      * @param {function} onConnect - Called when opponent connects
      * @param {function} onError - Called on connection error
      */
-    createRoom(onReady, onConnect, onError) {
+    createRoom(onReady, onConnect, onError, attempt = 1) {
         this.isHost = true;
         this.roomCode = P2PHandler.generateRoomCode();
         this.userId = HOST_USER_ID;
@@ -118,11 +120,12 @@ export class P2PHandler {
 
         this.peer.on('error', (err) => {
             console.error('PeerJS error:', err);
-            if (err.type === 'unavailable-id') {
-                // Room code already taken, try again
-                this.roomCode = P2PHandler.generateRoomCode();
+            if (err.type === 'unavailable-id' && attempt < P2PHandler.MAX_ROOM_ATTEMPTS) {
+                // Room code already taken, try another (a few times at most).
                 this.peer.destroy();
-                this.createRoom(onReady, onConnect, onError);
+                this.createRoom(onReady, onConnect, onError, attempt + 1);
+            } else if (err.type === 'unavailable-id') {
+                onError(new Error('Could not get a free room code. Try again.'));
             } else {
                 onError(err);
             }
@@ -148,7 +151,8 @@ export class P2PHandler {
 
         // If the host never answers (stale code, NAT trouble) don't leave the
         // guest staring at "Connecting..." forever.
-        const joinTimeout = setTimeout(() => {
+        clearTimeout(this._joinTimeout);
+        const joinTimeout = this._joinTimeout = setTimeout(() => {
             if (!this.connected) onError(new Error('Could not reach the host. Check the code and try again.'));
         }, 15000);
 
@@ -163,6 +167,7 @@ export class P2PHandler {
 
             conn.on('error', (err) => {
                 console.error('Connection error:', err);
+                clearTimeout(joinTimeout);
                 onError(err);
             });
         });
@@ -196,6 +201,7 @@ export class P2PHandler {
     setupConnection(conn, onConnect) {
         this.connected = true;
         this.lastHeardAt = Date.now();
+        this._lastRecvSeq = {}; // a new link means a new sender sequence
 
         conn.on('data', (data) => {
             this.lastHeardAt = Date.now();
@@ -318,6 +324,20 @@ export class P2PHandler {
         }
     }
 
+    _nextSeq() {
+        return ++this._sendSeq;
+    }
+
+    // True the first time a given event seq arrives; false for repeats.
+    // Messages without a seq (an older build on the other side) pass through.
+    _isFresh(kind, seq) {
+        if (typeof seq !== 'number') return true;
+        const last = this._lastRecvSeq[kind];
+        if (last !== undefined && seq <= last) return false;
+        this._lastRecvSeq[kind] = seq;
+        return true;
+    }
+
     // --- Game State Methods ---
 
     async initPlayer(name) {
@@ -338,16 +358,28 @@ export class P2PHandler {
         this.saveStats();
     }
 
+    // Sent on every move, so keep it small: plain objects (PeerJS serializes
+    // them; no JSON-in-JSON), and the next/hold previews only when they change.
     async sendGameState(grid, koCount, garbageQueue, activePiece, nextPieces = null, holdPiece = null) {
-        this.send('gameState', {
-            grid: grid ? JSON.stringify(grid) : null,
+        const payload = {
+            grid: grid || null,
             ko: koCount,
             garbage: garbageQueue,
             activePiece: activePiece,
-            nextPieces: nextPieces,
-            holdPiece: holdPiece,
-            timestamp: Date.now()
-        });
+        };
+        if (nextPieces) {
+            const next = nextPieces.slice(0, 3); // the preview shows three
+            const key = next.join(',');
+            if (key !== this._sentNextKey) { payload.nextPieces = next; this._sentNextKey = key; }
+        }
+        if (holdPiece !== this._sentHold) { payload.holdPiece = holdPiece; this._sentHold = holdPiece; }
+        this.send('gameState', payload);
+    }
+
+    // A new match means a fresh opponent board: resend the previews.
+    _resetSentPreviews() {
+        this._sentNextKey = undefined;
+        this._sentHold = undefined;
     }
 
     async sendAttack(opponentId, lines, effect = null) {
@@ -356,7 +388,7 @@ export class P2PHandler {
             to: opponentId,
             lines: lines,
             effect: effect,
-            timestamp: Date.now()
+            seq: this._nextSeq()
         });
     }
 
@@ -364,7 +396,7 @@ export class P2PHandler {
         this.send('bomb', {
             from: this.userId,
             to: opponentId,
-            timestamp: Date.now()
+            seq: this._nextSeq()
         });
     }
 
@@ -376,8 +408,7 @@ export class P2PHandler {
     }
 
     handleBomb(payload) {
-        if (payload.to === this.userId && payload.timestamp > this.lastProcessedBombTime) {
-            this.lastProcessedBombTime = payload.timestamp;
+        if (payload.to === this.userId && this._isFresh('bomb', payload.seq)) {
             if (this.callbacks.onBomb) this.callbacks.onBomb();
         }
     }
@@ -388,10 +419,7 @@ export class P2PHandler {
     }
 
     handleGameState(payload) {
-        const data = {
-            [`${this.opponentId}`]: JSON.stringify(payload)
-        };
-        if (this.callbacks.onMatch) this.callbacks.onMatch(data);
+        if (this.callbacks.onMatch) this.callbacks.onMatch({ [this.opponentId]: payload });
     }
 
     listenToAttacks(callback) {
@@ -400,8 +428,7 @@ export class P2PHandler {
     }
 
     handleAttack(payload) {
-        if (payload.to === this.userId && payload.timestamp > this.lastProcessedAttackTime) {
-            this.lastProcessedAttackTime = payload.timestamp;
+        if (payload.to === this.userId && this._isFresh('attack', payload.seq)) {
             if (this.callbacks.onAttack) this.callbacks.onAttack(payload.lines, payload.effect);
         }
     }
@@ -540,21 +567,26 @@ export class P2PHandler {
     }
 
     async triggerMatchStart() {
+        const COUNTDOWN_MS = 3000;
         const startData = {
-            startTime: Date.now() + 3000,
+            // Relative delay, not a wall-clock time: the two machines' clocks
+            // can disagree by seconds. The guest converts it to its own clock.
+            delayMs: COUNTDOWN_MS,
             seed: Math.random(),
-            timestamp: Date.now()
+            seq: this._nextSeq()
         };
         this.gameState.matchStart = startData;
-        this.lastStartTime = startData.timestamp; // Prevent duplicate handling
+        this._clearRematchFlags();
+        this._resetSentPreviews();
         this.send('matchStart', startData);
 
         // Also start the host's own game
+        const startTime = Date.now() + COUNTDOWN_MS;
         if (this.callbacks.onMatchStart) {
-            this.callbacks.onMatchStart(startData.startTime, startData.seed);
+            this.callbacks.onMatchStart(startTime, startData.seed);
         }
 
-        return startData.startTime;
+        return startTime;
     }
 
     listenToMatchStart(callback) {
@@ -563,29 +595,56 @@ export class P2PHandler {
     }
 
     handleMatchStart(payload) {
-        if (Date.now() - payload.timestamp < 10000) {
-            if (this.lastStartTime !== payload.timestamp) {
-                this.lastStartTime = payload.timestamp;
-                if (this.callbacks.onMatchStart) this.callbacks.onMatchStart(payload.startTime, payload.seed);
-            }
+        if (!this._isFresh('matchStart', payload.seq)) return;
+        this._clearRematchFlags();
+        this._resetSentPreviews();
+        // The packet spent roughly half a round trip in flight, so the host's
+        // countdown is already that far along.
+        const delayMs = typeof payload.delayMs === 'number' ? payload.delayMs : 3000;
+        const transitMs = this.latencyMs ? this.latencyMs / 2 : 0;
+        const startTime = Date.now() + Math.max(0, delayMs - transitMs);
+        if (this.callbacks.onMatchStart) this.callbacks.onMatchStart(startTime, payload.seed);
+    }
+
+    _clearRematchFlags() {
+        for (const key of Object.keys(this.gameState)) {
+            if (key.startsWith('rematch_')) delete this.gameState[key];
+        }
+    }
+
+    // Fires the rematch callback once both players have clicked Play Again,
+    // whichever side clicked last, then clears the flags so the next
+    // rematch starts from scratch.
+    _evaluateRematch() {
+        const meReady = !!this.gameState[`rematch_${this.userId}`];
+        const opReady = !!this.gameState[`rematch_${this.opponentId}`];
+        const cb = this.callbacks.onRematch;
+        if (!cb) return;
+        if (meReady && opReady) {
+            this._clearRematchFlags();
+            cb(true);
+        } else {
+            cb(false);
         }
     }
 
     async setRematch(isReady) {
         this.gameState[`rematch_${this.userId}`] = isReady;
         this.send('rematch', { userId: this.userId, isReady });
+        this._evaluateRematch();
     }
 
     listenToRematch(opponentId, callback) {
         this.callbacks.onRematch = callback;
-        return () => { this.callbacks.onRematch = null; };
+        this._evaluateRematch(); // the opponent may already be waiting
+        return () => {
+            if (this.callbacks.onRematch === callback) this.callbacks.onRematch = null;
+        };
     }
 
     handleRematch(payload) {
         this.gameState[`rematch_${payload.userId}`] = payload.isReady;
-        const meReady = this.gameState[`rematch_${this.userId}`];
-        const opReady = this.gameState[`rematch_${this.opponentId}`];
-        if (this.callbacks.onRematch) this.callbacks.onRematch(meReady && opReady);
+        this._evaluateRematch();
     }
 
     async setPause(isPaused) {
@@ -696,6 +755,7 @@ export class P2PHandler {
 
     destroy() {
         clearInterval(this._heartbeat);
+        clearTimeout(this._joinTimeout);
         if (this._onUnload) {
             window.removeEventListener('pagehide', this._onUnload);
             window.removeEventListener('beforeunload', this._onUnload);

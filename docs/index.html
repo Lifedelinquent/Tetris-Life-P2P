@@ -21,7 +21,8 @@
     <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Press+Start+2P&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
     <!-- PeerJS for P2P connections -->
-    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+    <!-- defer: only needed once a room is created or joined; still runs before main.js -->
+    <script defer src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 
 <body>
@@ -46,7 +47,7 @@
                 <label class="settings-row">
                     <span>Music</span>
                     <input type="range" id="set-music-vol" min="0" max="1" step="0.05">
-                    <span class="settings-num" id="set-music-vol-out">0.20</span>
+                    <span class="settings-num" id="set-music-vol-out">0.30</span>
                 </label>
                 <label class="settings-row">
                     <span>SFX</span>
@@ -629,7 +630,7 @@
             // alert('Javascript Error: ' + e.message); 
         });
     </script>
-    <script type="module" src="main.js?v=14"
+    <script type="module" src="main.js?v=15"
         onerror="alert('Failed to load main.js module. Check console for CORS or Syntax errors.')"></script>
 </body>
 

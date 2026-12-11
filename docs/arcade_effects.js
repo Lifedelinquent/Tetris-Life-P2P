@@ -121,6 +121,7 @@ export class ArcadeManager {
     }
 
     resize() {
+        this.invalidateBoardRects();
         if (this.canvas) {
             this.canvas.width = window.innerWidth;
             this.canvas.height = window.innerHeight;
@@ -182,6 +183,19 @@ export class ArcadeManager {
         const baseAlpha = 0.15 + 0.65 * (1.0 - t.z / 300);
         const allFaces = [];
 
+        // The piece's rotation as a 3x3 matrix (columns = rotated unit axes),
+        // built once per frame instead of 6 trig calls per vertex and normal.
+        const ax = this.rotate3D([1, 0, 0], t.rx, t.ry, t.rz);
+        const ay = this.rotate3D([0, 1, 0], t.rx, t.ry, t.rz);
+        const az = this.rotate3D([0, 0, 1], t.rx, t.ry, t.rz);
+        const rot = (x, y, z) => [
+            ax[0] * x + ay[0] * y + az[0] * z,
+            ax[1] * x + ay[1] * y + az[1] * z,
+            ax[2] * x + ay[2] * y + az[2] * z,
+        ];
+        // Face normals are the same for every cube in the piece.
+        const rotNormals = FACE_NORMALS.map(n => rot(n[0], n[1], n[2]));
+
         t.cubes.forEach((cubeLocalCenter) => {
             const cubeVertices = [];
             CUBE_VERTICES.forEach((uv) => {
@@ -189,7 +203,7 @@ export class ArcadeManager {
                 const ly = (cubeLocalCenter[1] + uv[1]) * t.size;
                 const lz = (cubeLocalCenter[2] + uv[2]) * t.size;
 
-                const rotated = this.rotate3D([lx, ly, lz], t.rx, t.ry, t.rz);
+                const rotated = rot(lx, ly, lz);
 
                 const absX = t.x + rotated[0];
                 const absY = t.y + rotated[1];
@@ -203,8 +217,7 @@ export class ArcadeManager {
             });
 
             CUBE_FACES.forEach((faceIndices, faceIdx) => {
-                const localNormal = FACE_NORMALS[faceIdx];
-                const rotNormal = this.rotate3D(localNormal, t.rx, t.ry, t.rz);
+                const rotNormal = rotNormals[faceIdx];
 
                 if (rotNormal[2] < 0) {
                     const avgZ = (cubeVertices[faceIndices[0]].z +
@@ -250,13 +263,15 @@ export class ArcadeManager {
                 ctx.fill();
             }
 
+            // Neon edge: a wide faint stroke under a thin bright one. Looks
+            // close to shadowBlur at a fraction of the cost (no blur pass).
             ctx.strokeStyle = face.color;
+            ctx.lineWidth = 6;
+            ctx.globalAlpha = 0.18 * baseAlpha;
+            ctx.stroke();
             ctx.lineWidth = 1.8;
             ctx.globalAlpha = 0.85 * baseAlpha;
-            ctx.shadowBlur = 12;
-            ctx.shadowColor = face.color;
             ctx.stroke();
-            ctx.shadowBlur = 0;
         });
 
         ctx.globalAlpha = 1.0;
@@ -287,9 +302,7 @@ export class ArcadeManager {
     createFloatingText(text, x, y, color = '#fff') {
         this._floats = (this._floats || []).filter(f => f.el.isConnected);
 
-        const boards = [...document.querySelectorAll('.main-board-container')]
-            .map(b => b.getBoundingClientRect())
-            .filter(r => r.width > 80 && r.height > 80);
+        const boards = this._boardRects();
         let board = null;
         if (boards.length) {
             board = boards.reduce((best, r) =>
@@ -382,6 +395,24 @@ export class ArcadeManager {
         rec.restart();
     }
 
+    // Board positions for placing callouts. Measuring forces a layout, so
+    // the rects are cached and refreshed on resize, when the game screen is
+    // shown, or after a second at most.
+    _boardRects() {
+        const now = performance.now();
+        if (!this._boardRectCache || now - this._boardRectAt > 1000) {
+            this._boardRectCache = [...document.querySelectorAll('.main-board-container')]
+                .map(b => b.getBoundingClientRect())
+                .filter(r => r.width > 80 && r.height > 80);
+            this._boardRectAt = now;
+        }
+        return this._boardRectCache;
+    }
+
+    invalidateBoardRects() {
+        this._boardRectCache = null;
+    }
+
     // --- Synthwave backdrop: sky + striped sun (cached) and a scrolling
     //     perspective grid floor (drawn per frame) ---
 
@@ -470,10 +501,6 @@ export class ArcadeManager {
         const phase = reduce ? 0 : (now * speed) % 1;
 
         ctx.save();
-        ctx.strokeStyle = 'rgba(255, 60, 220, 0.75)';
-        ctx.lineWidth = 1.5;
-        ctx.shadowColor = '#FF2BD6';
-        ctx.shadowBlur = 8;
         ctx.beginPath();
         // Horizontal rungs: depth d -> screen y via 1/d perspective.
         for (let i = 1; i < 26; i++) {
@@ -491,46 +518,69 @@ export class ArcadeManager {
             ctx.moveTo(W / 2 + (xBottom - W / 2) * 0.02, hY);
             ctx.lineTo(xBottom, H);
         }
+        // Glow as a wide faint stroke under the line (no shadowBlur pass).
+        ctx.strokeStyle = 'rgba(255, 43, 214, 0.22)';
+        ctx.lineWidth = 5;
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(255, 60, 220, 0.75)';
+        ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.restore();
 
-        // Fade the grid into the horizon haze.
-        const haze = ctx.createLinearGradient(0, hY, 0, hY + (H - hY) * 0.35);
-        haze.addColorStop(0, 'rgba(58, 11, 74, 0.95)');
-        haze.addColorStop(1, 'rgba(58, 11, 74, 0)');
-        ctx.fillStyle = haze;
+        // Fade the grid into the horizon haze (gradient cached per size).
+        if (!this._haze || this._hazeKey !== `${W}x${H}`) {
+            const haze = ctx.createLinearGradient(0, hY, 0, hY + (H - hY) * 0.35);
+            haze.addColorStop(0, 'rgba(58, 11, 74, 0.95)');
+            haze.addColorStop(1, 'rgba(58, 11, 74, 0)');
+            this._haze = haze;
+            this._hazeKey = `${W}x${H}`;
+        }
+        ctx.fillStyle = this._haze;
         ctx.fillRect(0, hY, W, (H - hY) * 0.35);
     }
 
     animate() {
+        const now = performance.now();
+        // Motion is tuned per 60 Hz frame; scale by real frame time so it
+        // runs at the same speed on 120/144 Hz screens.
+        const dt = this._lastAnimTime ? Math.min((now - this._lastAnimTime) / (1000 / 60), 3) : 1;
+        this._lastAnimTime = now;
+
+        // During a match the backdrop sits behind the mostly opaque game
+        // container, so ~30 fps is plenty there.
+        const inGame = document.body.classList.contains('in-game');
+        const bgDue = !inGame || !this._lastBgDraw || now - this._lastBgDraw >= 32;
+
         if (this.ctx) {
-            this._drawSynthwave(this.ctx, performance.now());
-
             this.tetrominos.forEach((t, i) => {
-                t.y += t.speed;
-                t.rx += t.rotSpeedX;
-                t.ry += t.rotSpeedY;
-                t.rz += t.rotSpeedZ;
-
+                t.y += t.speed * dt;
+                t.rx += t.rotSpeedX * dt;
+                t.ry += t.rotSpeedY * dt;
+                t.rz += t.rotSpeedZ * dt;
                 if (t.y > this.canvas.height + 150) {
                     this.tetrominos[i] = this.createTetromino();
                 }
-
-                this.draw3DTetromino(t, this.ctx);
             });
+            if (bgDue) {
+                this._lastBgDraw = now;
+                this._drawSynthwave(this.ctx, now);
+                for (const t of this.tetrominos) this.draw3DTetromino(t, this.ctx);
+            }
         }
 
-        // Draw FG Effects
-        if (this.effectCtx) {
+        // Draw FG Effects (only while there's something to draw, plus one
+        // final clear after the last particle is gone).
+        if (this.effectCtx && (this.particles.length > 0 || this._effectsDirty)) {
             this.effectCtx.clearRect(0, 0, this.effectCanvas.width, this.effectCanvas.height);
+            this._effectsDirty = this.particles.length > 0;
 
             // Particles
             for (let i = this.particles.length - 1; i >= 0; i--) {
                 const p = this.particles[i];
-                p.x += p.vx;
-                p.y += p.vy;
-                p.vy += 0.2; // Gravity
-                p.life -= 0.02;
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+                p.vy += 0.2 * dt; // Gravity
+                p.life -= 0.02 * dt;
 
                 if (p.life <= 0) {
                     this.particles.splice(i, 1);
@@ -546,7 +596,7 @@ export class ArcadeManager {
             }
         }
 
-        requestAnimationFrame(() => this.animate());
+        requestAnimationFrame(this._animateFrame ??= () => this.animate());
     }
 
     // --- Audio ---
@@ -612,8 +662,10 @@ export class ArcadeManager {
             console.warn("Failed to create BGM source node in initAudio:", e);
         }
 
-        this.gameOverAudio = new Audio('music/46. Game Over BGM [Tetris Gameboy Theme].mp3');
+        this.gameOverAudio = new Audio();
+        this.gameOverAudio.preload = 'none'; // fetched when a match ends, not at page load
         this.gameOverAudio.crossOrigin = "anonymous";
+        this.gameOverAudio.src = 'music/46. Game Over BGM [Tetris Gameboy Theme].mp3';
         try {
             this.gameOverSource = this.audioCtx.createMediaElementSource(this.gameOverAudio);
             this.gameOverSource.connect(this.bgmGain);
@@ -635,7 +687,12 @@ export class ArcadeManager {
         }
         this.noiseBuffer = buffer;
 
-        this._loadSfxSamples();
+        // SFX samples aren't needed until the player does something, so let
+        // the page finish loading first. Each sound falls back to its synth
+        // version until its sample arrives.
+        const loadSfx = () => this._loadSfxSamples();
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(loadSfx, { timeout: 2500 });
+        else setTimeout(loadSfx, 1000);
     }
 
     // --- Premium SFX samples (AI-generated, docs/sfx/*.mp3) ---
@@ -684,6 +741,10 @@ export class ArcadeManager {
     }
 
     setMusicSpeed(rate) {
+        // Called every frame; only touch the element when the rate changes
+        // (a new track resets playbackRate, so compare against the element).
+        if (rate === this.currentRate && (!this.audioElement || this.panicMode ||
+            this.audioElement.playbackRate === rate)) return;
         this.currentRate = rate;
         // MP3 playback via HTML5 Audio (skip while in panic mode so we don't fight it)
         if (this.audioElement && !this.panicMode) {
@@ -696,14 +757,10 @@ export class ArcadeManager {
         const vol = Math.max(0, Math.min(1, parseFloat(value)));
         this.musicVolume = vol;
 
-        // Cancel any in-flight fade so the user's drag wins. Without this
-        // the fade keeps stepping toward the captured-at-start target and
-        // fights every slider change for ~1.5s.
-        if (this.fadeInterval) {
-            clearInterval(this.fadeInterval);
-            this.fadeInterval = null;
-        }
-
+        // The slider drives bgmGain; track fades drive the <audio> element's
+        // own volume. They multiply, so a fade in progress is left alone:
+        // cancelling it used to strand the track at a partial volume (or,
+        // mid fade-out, skip starting the next track entirely).
         if (this.bgmGain) {
             this.bgmGain.gain.setValueAtTime(vol, this.audioCtx.currentTime);
         }
@@ -813,7 +870,7 @@ export class ArcadeManager {
         gain.gain.exponentialRampToValueAtTime(0.001, this.audioCtx.currentTime + 0.1);
 
         osc.connect(gain);
-        gain.connect(this.audioCtx.destination);
+        gain.connect(this.sfxGain);
 
         osc.start();
         osc.stop(this.audioCtx.currentTime + 0.1);
@@ -962,13 +1019,11 @@ export class ArcadeManager {
         });
     }
 
+    // Runs on the track's 'ended' event: it's already silent, so go
+    // straight to the next one (it fades itself in).
     fadeToNextTrack() {
         if (!this.musicOn) return;
-
-        // Fade out current, then play next
-        this.fadeOut(() => {
-            this.playRandomTrack();
-        });
+        this.playRandomTrack();
     }
 
     fadeIn(targetVolume = 0.3, duration = 1500) {
@@ -1169,7 +1224,7 @@ export class ArcadeManager {
     }
 
     playRotate() {
-        if (!this.audioCtx) return;
+        if (!this.audioCtx || this.isMuted) return;
         this.resumeAudio(); // Ensure context is running
         // Slight pitch variance keeps rapid rotations from sounding robotic.
         if (this._playSample('rotate', { volume: 0.55, rate: 0.96 + Math.random() * 0.08 })) return;
@@ -1189,7 +1244,7 @@ export class ArcadeManager {
     }
 
     playLand() {
-        if (!this.audioCtx) return;
+        if (!this.audioCtx || this.isMuted) return;
         this.resumeAudio();
         // TETR.IO-style soft lock click - clean pop, no bass.
         if (this._playSample('land', { volume: 0.5, rate: 0.97 + Math.random() * 0.06 })) return;
@@ -1215,7 +1270,7 @@ export class ArcadeManager {
     }
 
     playLineClear(lines) {
-        if (!this.audioCtx) return;
+        if (!this.audioCtx || this.isMuted) return;
         this.resumeAudio();
         const sampleName = lines >= 4 ? 'tetris' : `clear${lines}`;
         const sampleVol = lines >= 4 ? 1.0 : 0.75 + lines * 0.05;

@@ -6,6 +6,11 @@ import { BUSTER_SHAPES } from './tetris.js';
 import { settings } from './settings.js';
 
 export class BattleManager {
+    get SHIELD_COST()       { return settings.shieldCost; }
+    get LIGHTNING_COST()    { return settings.lightningCost; }
+    get BOMB_COST()         { return settings.bombCost; }
+    get COLOR_BUSTER_COST() { return settings.colorBusterCost; }
+
     constructor(engine, isPlayer1) {
         this.engine = engine;
         this.isPlayer1 = isPlayer1;
@@ -32,20 +37,28 @@ export class BattleManager {
 
         // Power-up Currency System (lines = currency)
         this.totalLinesCleared = 0;
-        this.SHIELD_COST       = settings.shieldCost;
-        this.LIGHTNING_COST    = settings.lightningCost;
-        this.BOMB_COST         = settings.bombCost;
-        this.COLOR_BUSTER_COST = settings.colorBusterCost;
+        // Power-up costs are read live from settings (see the getters below),
+        // so they always match the HUD, including host-synced values.
 
         this.shieldActive = false;
         this.onShieldUsed = null; // Set by main.js to refresh the shield button.
     }
 
-    // Reset the DoT pacing - called when fresh garbage arrives so the
-    // first chunk doesn't apply too soon (or too late) after queuing.
+    // Start the DoT pacing when garbage arrives on an empty meter. If the
+    // timer is already running, leave it alone: restarting it on every new
+    // attack would let a stream of small attacks postpone garbage forever.
     startDoTTimer() {
+        if (this._lastDotTickTime !== 0) return;
         this._dotElapsedMs = 0;
         this._lastDotTickTime = Date.now();
+    }
+
+    // After a pause, make the next tick measure from now so the paused time
+    // doesn't count toward bombs or garbage.
+    resyncTimers() {
+        const now = Date.now();
+        if (this._lastDotTickTime) this._lastDotTickTime = now;
+        for (const bt of this._bombTimers || []) bt.lastTickTime = now;
     }
 
     stopDoTTimer() {
@@ -85,7 +98,7 @@ export class BattleManager {
         // Add lines as currency + roll match-stat counters.
         this.totalLinesCleared += count;
         this.linesClearedTotal += count;
-        if (count === 4) this.tetrises++;
+        if (count >= 4) this.tetrises++;
 
         return true; // Always notify UI to update (may have new power-ups available)
     }
@@ -96,6 +109,17 @@ export class BattleManager {
         if (this.pendingGarbage > 0 && attackLines > 0) {
             const countered = Math.min(this.pendingGarbage, attackLines);
             this.pendingGarbage -= countered;
+            // Cancel the same rows addGarbage would apply next (oldest first),
+            // so the queue stays in step with pendingGarbage.
+            let left = countered;
+            while (left > 0 && this.pendingGarbageQueue.length > 0) {
+                const front = this.pendingGarbageQueue[0];
+                const take = Math.min(left, front.lines);
+                front.lines -= take;
+                left -= take;
+                if (front.lines === 0) this.pendingGarbageQueue.shift();
+            }
+            if (this.pendingGarbage === 0) this.stopDoTTimer();
             this.updateMeter();
             return attackLines - countered;
         }
@@ -352,7 +376,7 @@ export class BattleManager {
         // line clear breaks it. A drop with no clear preserves it.
         let b2bBonus = 0;
         if (linesCleared > 0) {
-            if (linesCleared === 4 || isTSpin) {
+            if (linesCleared >= 4 || isTSpin) {
                 if (this.backToBack) b2bBonus = 1;
                 this.backToBack = true;
             } else {
@@ -502,6 +526,9 @@ export class BattleManager {
         this.stopDoTTimer();
         this.pendingGarbage = 0;
         this.pendingGarbageQueue = [];
+        // Bombs were on the old board; their timers must not go off later.
+        this._bombTimers = [];
+        if (this.engine.activeBombs) this.engine.activeBombs = [];
         this.engine.grid = this.engine.createEmptyGrid();
         this.engine.gridChanged = true;
         this.updateMeter();

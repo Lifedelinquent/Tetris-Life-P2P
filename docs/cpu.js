@@ -8,7 +8,7 @@
 // board-evaluation heuristic, and animates its moves step by step so you
 // can watch it play.
 
-import { TetrisEngine, COLS, ROWS, PIECES } from './tetris.js';
+import { TetrisEngine, COLS, ROWS, ROTATED_PIECES } from './tetris.js';
 import { BattleManager } from './battle.js';
 import { HOST_USER_ID, GUEST_USER_ID, ALL_CLEAR_BONUS } from './config.js';
 
@@ -24,14 +24,13 @@ const ROLE_KEY = 'tetris_life_last_role';
 
 // --- Pure placement search (exported for tests) ---
 
+// Shared, read-only rotation table from the engine.
 function matrixFor(type, rotation, busterShape = null) {
     const base = type === 'BUSTER' ? (busterShape || 'T') : type;
-    let m = (PIECES[base] || PIECES.I).map(r => [...r]);
-    for (let i = 0; i < rotation; i++) {
-        m = m[0].map((_, c) => m.map(row => row[c]).reverse());
-    }
-    return m;
+    return (ROTATED_PIECES[base] || ROTATED_PIECES.I)[rotation];
 }
+
+const EMPTY_ROW = Object.freeze(new Array(COLS).fill(0));
 
 function collides(grid, m, px, py) {
     for (let y = 0; y < m.length; y++) {
@@ -88,25 +87,37 @@ export function evaluateBoard(grid, linesCleared) {
  */
 export function findPlacements(grid, type, busterShape = null) {
     const out = [];
+    // Simulate each lock on a scratch copy of the board: place the cells,
+    // score the board with full rows removed, then take the cells back out.
+    // (Copying the whole grid per candidate made ~100 copies per piece.)
+    const g = grid.map(r => [...r]);
+    const cell = type === 'BUSTER' ? 0 : type;
+    const placed = [];
     for (const rotation of rotationsFor(type)) {
         const m = matrixFor(type, rotation, busterShape);
         for (let x = -3; x < COLS; x++) {
-            if (collides(grid, m, x, -2)) continue;
+            if (collides(g, m, x, -2)) continue;
             let y = -2;
-            while (!collides(grid, m, x, y + 1)) y++;
-            // Simulate the lock + line clear.
-            const g = grid.map(r => [...r]);
+            while (!collides(g, m, x, y + 1)) y++;
             let overTop = false;
-            m.forEach((row, dy) => row.forEach((v, dx) => {
-                if (!v) return;
-                if (y + dy < 0) overTop = true;
-                else g[y + dy][x + dx] = type === 'BUSTER' ? 0 : type;
-            }));
+            placed.length = 0;
+            for (let dy = 0; dy < m.length && !overTop; dy++) {
+                for (let dx = 0; dx < m[dy].length; dx++) {
+                    if (!m[dy][dx]) continue;
+                    if (y + dy < 0) { overTop = true; break; }
+                    placed.push(y + dy, x + dx);
+                }
+            }
             if (overTop) continue;
-            const kept = g.filter(r => !r.every(c => c !== 0));
+            for (let i = 0; i < placed.length; i += 2) g[placed[i]][placed[i + 1]] = cell;
+            const kept = [];
+            for (let r = 0; r < ROWS; r++) {
+                if (!g[r].every(c => c !== 0)) kept.push(g[r]);
+            }
             const linesCleared = ROWS - kept.length;
-            while (kept.length < ROWS) kept.unshift(new Array(COLS).fill(0));
+            while (kept.length < ROWS) kept.unshift(EMPTY_ROW);
             out.push({ rotation, x, y, linesCleared, score: evaluateBoard(kept, linesCleared) });
+            for (let i = 0; i < placed.length; i += 2) g[placed[i]][placed[i + 1]] = 0;
         }
     }
     out.sort((a, b) => b.score - a.score);
@@ -224,6 +235,7 @@ export class CpuOpponent {
         this.score = 0;
         this.paused = false;
         this.engine = new TetrisEngine(document.createElement('canvas'), null, null, seed);
+        this.engine.headless = true; // nobody draws the bot's own engine
         this.battle = new BattleManager(this.engine, botPrefix === 'p1');
         this.battle.setupBombDetonation();
         this.plan = null;
@@ -259,10 +271,8 @@ export class CpuOpponent {
 
     _resyncTimers() {
         if (!this.battle) return;
-        const now = Date.now();
-        if (this.battle._lastDotTickTime) this.battle._lastDotTickTime = now;
-        for (const bt of this.battle._bombTimers || []) bt.lastTickTime = now;
-        this._nextPieceAt = now + this.level.thinkMs;
+        this.battle.resyncTimers();
+        this._nextPieceAt = Date.now() + this.level.thinkMs;
     }
 
     _step() {
@@ -355,7 +365,9 @@ export class CpuOpponent {
         const result = eng.lockPiece();
         eng.particles.length = 0; // nobody renders the bot's engine
 
-        this.score += 25 + dropped * 2 + ([0, 100, 300, 500, 800][result.linesCleared] || 0);
+        const lines = result.linesCleared;
+        this.score += 25 + dropped * 2 + (lines >= 4 ? 800 + (lines - 4) * 200 : [0, 100, 300, 500][lines]);
+        if (lines > 0) { this._clearSeq = (this._clearSeq || 0) + 1; this._lastClearLines = lines; }
         if (result.linesCleared > 0) b.onLineClear(result.linesCleared);
         if (result.bombDefused && result.defusedBombIds) {
             b._bombTimers = b._bombTimers.filter(bt => !result.defusedBombIds.includes(bt.id));
@@ -401,16 +413,18 @@ export class CpuOpponent {
             backToBack: b.backToBack,
             linesBank: b.totalLinesCleared,
             busterShape: eng.busterShape,
+            clearSeq: this._clearSeq || 0,
+            clearLines: this._lastClearLines || 0,
         };
         const payload = {
-            grid: withGrid ? JSON.stringify(eng.grid) : null,
+            grid: withGrid ? eng.grid.map(r => [...r]) : null,
             ko: this.koCount || 0,
             garbage: b.pendingGarbage,
             activePiece,
             nextPieces: eng.nextPieces.slice(0, 3),
             holdPiece: eng.holdPiece,
         };
-        this.callbacks.onMatch({ [this.opponentId]: JSON.stringify(payload) });
+        this.callbacks.onMatch({ [this.opponentId]: payload });
     }
 }
 

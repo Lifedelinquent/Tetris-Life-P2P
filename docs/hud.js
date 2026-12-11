@@ -110,6 +110,8 @@ export function updateOpponentRecord(fb, opponentStats) {
 
 // --- Match-end stats card ---
 
+let statTweenTimers = [];
+
 export function populateStatsCard({ battle, startTime, endTime = Date.now(), score, capMs = settings.matchDurationMs }) {
     const lines    = battle ? battle.linesClearedTotal : 0;
     const tetris   = battle ? battle.tetrises          : 0;
@@ -150,8 +152,12 @@ export function populateStatsCard({ battle, startTime, endTime = Date.now(), sco
         .forEach(resetNum);
 
     // Stagger so the numbers appear to count up in sequence with the row reveals.
+    // A card reopened quickly (fast rematch) cancels the old card's pending
+    // tweens so they can't overwrite the new numbers.
+    statTweenTimers.forEach(clearTimeout);
+    statTweenTimers = [];
     const tween = (id, target, delay) => {
-        setTimeout(() => animateNumber(id, target), delay);
+        statTweenTimers.push(setTimeout(() => animateNumber(id, target), delay));
     };
     tween('stat-lines',     lines,    50);
     tween('stat-tetrises',  tetris,  150);

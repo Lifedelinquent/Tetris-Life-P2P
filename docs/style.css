@@ -26,6 +26,12 @@ body {
     animation: pulse-glow 1s infinite;
 }
 
+/* Gentle breathing (opacity only, so it stays on the compositor). */
+@keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: 0.72; }
+}
+
 @keyframes pulse-glow {
 
     0%,
@@ -168,21 +174,6 @@ body {
     filter: drop-shadow(0 0 15px #0DFF72);
 }
 
-/* Button avatars (next to selection buttons) */
-.btn-avatar {
-    height: 3rem;
-    width: auto;
-    vertical-align: middle;
-    margin-right: 10px;
-    border-radius: 5px;
-    filter: drop-shadow(0 0 10px #0DFF72);
-    animation: pulse-glow 1.5s infinite;
-}
-
-.btn-avatar.hidden {
-    display: none;
-}
-
 .user-selection button.arcade-btn,
 .overlay button.arcade-btn {
     padding: 20px 40px;
@@ -257,43 +248,6 @@ body {
     background: #0DFF72;
     color: #000;
     box-shadow: 0 0 10px #0DFF72;
-    box-shadow: 0 0 10px #0DFF72;
-}
-
-/* Rules Section */
-.rules-container {
-    background: rgba(0, 0, 0, 0.8);
-    border: 2px solid #fff;
-    padding: 20px;
-    border-radius: 10px;
-    margin-bottom: 30px;
-    max-width: 600px;
-    text-align: left;
-    box-shadow: 0 0 20px rgba(255, 255, 255, 0.2);
-}
-
-.rule-item {
-    font-size: 0.7rem;
-    /* Small for Arcade Font */
-    margin-bottom: 15px;
-    display: flex;
-    align-items: center;
-    gap: 15px;
-    line-height: 1.4;
-    color: #ccc;
-}
-
-.rule-item .icon {
-    font-size: 1.5rem;
-    min-width: 40px;
-    text-align: center;
-    text-shadow: 0 0 10px currentColor;
-    /* Glow based on emoji color effectively */
-}
-
-.rule-item strong {
-    color: #0DC2FF;
-    text-shadow: 0 0 5px #0DC2FF;
 }
 
 /* --- Layout & Structure --- */
@@ -651,28 +605,6 @@ body.single-player {
     animation: pulse 1s infinite;
 }
 
-#p1-shield-btn:hover {
-    border-color: #3498db;
-    box-shadow: 0 0 15px #3498db;
-}
-
-#p1-rush-btn:hover {
-    border-color: #f1c40f;
-    box-shadow: 0 0 15px #f1c40f;
-}
-
-#p1-twin-btn:hover {
-    border-color: #e74c3c;
-    box-shadow: 0 0 15px #e74c3c;
-}
-
-/* Responsive adjustments */
-@media (max-width: 1400px) {
-    .boards-wrapper {
-        gap: 20px;
-    }
-}
-
 /* Tooltip Styling */
 .tooltip {
     position: absolute;
@@ -703,13 +635,6 @@ body.single-player {
 body.single-player .p2-split,
 body.single-player .vs-divider {
     display: none !important;
-}
-
-body.single-player .game-container {
-    grid-template-columns: 1fr;
-    max-width: 800px;
-    /* Slightly wider to feel grand */
-    margin: 0 auto;
 }
 
 body.single-player .p1-split {
@@ -1023,12 +948,11 @@ body.single-player .p1-border {
 /* BOMB SENT: emoji flies from sender's board to opponent's */
 .fx-bomb-flying-wrap {
     position: fixed;
-    transform: translate(-50%, -50%);
+    left: 0;
+    top: 0;
     pointer-events: none;
     z-index: 1500;
-    transition: left 0.75s cubic-bezier(0.4, 0, 0.2, 1),
-                top 0.75s cubic-bezier(0.4, 0, 0.2, 1);
-    will-change: left, top;
+    will-change: transform;
 }
 .fx-bomb-flying {
     font-size: 3rem;
@@ -1064,14 +988,14 @@ body.single-player .p1-border {
     position: absolute;
     left: 50%;
     top: 50%;
-    width: 0;
-    height: 0;
+    width: 220%;
+    height: 220%;
     border-radius: 50%;
     background: conic-gradient(
         from 0deg,
         #FF0D72, #FFE138, #0DFF72, #0DC2FF, #F538FF, #FF0D72
     );
-    transform: translate(-50%, -50%);
+    transform: translate(-50%, -50%) scale(0);
     animation: fx-buster-wave 0.75s ease-out forwards;
     pointer-events: none;
     z-index: 6;
@@ -1079,8 +1003,8 @@ body.single-player .p1-border {
     opacity: 0.85;
 }
 @keyframes fx-buster-wave {
-    0%   { width: 0;    height: 0;    opacity: 1; }
-    100% { width: 220%; height: 220%; opacity: 0; }
+    0%   { transform: translate(-50%, -50%) scale(0); opacity: 1; }
+    100% { transform: translate(-50%, -50%) scale(1); opacity: 0; }
 }
 
 /* Center flash burst that fires the moment Color Buster activates. */
@@ -1165,30 +1089,31 @@ body.single-player .p1-border {
             transparent 55%,
             rgba(0, 0, 0, 0.55) 100%
         );
-    mix-blend-mode: multiply;
 }
 body.no-crt #crt-overlay { display: none; }
 
-/* Danger Mode */
-@keyframes danger-pulse {
-    0% {
-        box-shadow: inset 0 0 20px #ff0000, 0 0 20px #ff0000;
-        border-color: #ff0000;
-    }
-
-    50% {
-        box-shadow: inset 0 0 50px #ff0000, 0 0 40px #ff0000;
-        border-color: #ff0000;
-    }
-
-    100% {
-        box-shadow: inset 0 0 20px #ff0000, 0 0 20px #ff0000;
-        border-color: #ff0000;
-    }
-}
-
+/* Danger Mode: a steady red glow, plus a stronger glow layer that pulses
+   by opacity (cheap to animate, unlike box-shadow). */
+/* !important: main.js gives your own board an inline gold border/glow. */
 .danger-mode {
-    animation: danger-pulse 0.5s infinite;
+    border-color: #ff0000 !important;
+    box-shadow: inset 0 0 20px #ff0000, 0 0 20px #ff0000 !important;
+}
+.main-board-container::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    box-shadow: inset 0 0 50px #ff0000, 0 0 40px #ff0000;
+    opacity: 0;
+    z-index: 5;
+}
+.main-board-container.danger-mode::before {
+    animation: danger-glow 0.5s infinite;
+}
+@keyframes danger-glow {
+    0%, 100% { opacity: 0; }
+    50%      { opacity: 1; }
 }
 
 /* Stronger vignette overlay inside the playfield when stack is high.
